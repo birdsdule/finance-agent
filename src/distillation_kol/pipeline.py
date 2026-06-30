@@ -27,19 +27,46 @@ def ingest(kol_id: str, limit: int = 20) -> int:
 
 
 def distill(kol_id: str) -> int:
-    """Extract beliefs from raw items that haven't been distilled yet."""
-    from .distill.extractor import extract_beliefs
+    """Extract beliefs from undistilled raw items, then reconcile them into the store.
 
+    Returns the number of beliefs inserted (after dedup/supersede).
+    """
+    from .distill.extractor import extract_beliefs
+    from .update import reconcile
+
+    inserted = 0
     with Store(config.DB_PATH) as st:
-        pending = st.raw_items_without_beliefs(kol_id)
-        n = 0
-        for item in pending:
+        for item in st.pending_raw_items(kol_id):
             try:
                 beliefs = extract_beliefs(item)
             except Exception as e:  # noqa: BLE001 - one bad item shouldn't kill the batch
                 log.warning("extract failed for %s: %s", item.url, e)
                 continue
-            for b in beliefs:
-                st.add_belief(b)
-                n += 1
-    return n
+            stats = reconcile(st, kol_id, beliefs)
+            if item.id is not None:
+                st.mark_distilled(item.id)  # never re-charge for this transcript
+            inserted += stats.inserted
+            log.info(
+                "distilled %s: +%d new, %d superseded, %d dup",
+                item.url, stats.inserted, stats.superseded, stats.skipped,
+            )
+    return inserted
+
+
+def refresh_profile(kol_id: str):
+    """Rebuild and store the KOL's persona profile from active beliefs."""
+    from .profile import refresh_profile as _refresh
+
+    cfg = load_kols()[kol_id]
+    with Store(config.DB_PATH) as st:
+        return _refresh(st, kol_id, cfg.name)
+
+
+def update(kol_id: str, limit: int = 20) -> dict:
+    """Full incremental pipeline: ingest -> distill -> refresh profile."""
+    new_raw = ingest(kol_id, limit=limit)
+    inserted = distill(kol_id)
+    profile = refresh_profile(kol_id)
+    result = {"new_raw": new_raw, "beliefs_inserted": inserted, "profile_version": profile.version}
+    log.info("update %s: %s", kol_id, result)
+    return result

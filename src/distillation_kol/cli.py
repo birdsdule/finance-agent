@@ -74,12 +74,13 @@ def cmd_distill(args: argparse.Namespace) -> int:
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    try:
-        from .pipeline import update
-    except ImportError:
-        print("update not implemented yet (P3).", file=sys.stderr)
-        return 2
-    update(args.kol)
+    from .pipeline import update
+
+    result = update(args.kol)
+    print(
+        f"new raw: {result['new_raw']} | beliefs inserted: {result['beliefs_inserted']} "
+        f"| profile v{result['profile_version']}"
+    )
     return 0
 
 

@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS raw_items (
     text         TEXT NOT NULL,
     fetched_at   TEXT NOT NULL,
     content_hash TEXT NOT NULL,
+    distilled    INTEGER NOT NULL DEFAULT 0,
     UNIQUE(kol_id, content_hash)
 );
 
@@ -104,7 +105,14 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Idempotent column adds for DBs created by older versions."""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(raw_items)")}
+        if "distilled" not in cols:
+            self.conn.execute("ALTER TABLE raw_items ADD COLUMN distilled INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.conn.close()
@@ -151,14 +159,17 @@ class Store:
         ).fetchone()
         return datetime.fromisoformat(row["m"]) if row and row["m"] else None
 
-    def raw_items_without_beliefs(self, kol_id: str) -> list[RawItem]:
+    def pending_raw_items(self, kol_id: str) -> list[RawItem]:
+        """Raw items not yet distilled (regardless of whether they yielded beliefs)."""
         rows = self.conn.execute(
-            """SELECT r.* FROM raw_items r
-               LEFT JOIN beliefs b ON b.source_item_id = r.id
-               WHERE r.kol_id=? AND b.id IS NULL""",
+            "SELECT * FROM raw_items WHERE kol_id=? AND distilled=0 ORDER BY published_at",
             (kol_id,),
         ).fetchall()
         return [self._row_to_raw(r) for r in rows]
+
+    def mark_distilled(self, item_id: int) -> None:
+        self.conn.execute("UPDATE raw_items SET distilled=1 WHERE id=?", (item_id,))
+        self.conn.commit()
 
     # ---------- beliefs ----------
     def add_belief(self, b: BeliefUnit) -> int:
