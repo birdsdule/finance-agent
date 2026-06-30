@@ -19,6 +19,9 @@ venv/
 .env
 .env.*
 
+# Runtime data (db, fetched content, per-user kol config)
+data/
+
 # IDE
 .vscode/
 .idea/

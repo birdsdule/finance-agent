@@ -5,16 +5,32 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "distillation-kol"
 version = "0.0.1"
-description = "占位仓库，待补充。"
+description = "把两个投资 KOL 蒸馏成可随时间更新的 persona agent。"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "anthropic>=0.40",
+    "pydantic>=2.7",
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+]
 
 [project.optional-dependencies]
+ingest = [
+    "youtube-transcript-api>=0.6",
+    "yt-dlp>=2024.0",
+    "faster-whisper>=1.0",
+]
+schedule = [
+    "apscheduler>=3.10",
+]
 dev = [
     "pytest>=8",
     "ruff>=0.6",
 ]
+
+[project.scripts]
+dkol = "distillation_kol.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

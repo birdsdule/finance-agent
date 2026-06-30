@@ -1,0 +1,69 @@
+"""项目配置：两个 KOL 的身份与采集参数、模型与路径。
+
+真实 handle/channel 请在 data/kols.toml 或环境变量里覆盖；这里给占位默认值。
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# 项目根（src 的上两级）
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = Path(os.getenv("DKOL_DATA_DIR", ROOT / "data"))
+DB_PATH = Path(os.getenv("DKOL_DB_PATH", DATA_DIR / "dkol.db"))
+MANUAL_DIR = DATA_DIR / "manual"  # X 抓取失败时的手动导入兜底目录
+
+# 模型：抽取用便宜模型，persona/对账用强模型
+EXTRACT_MODEL = os.getenv("DKOL_EXTRACT_MODEL", "claude-sonnet-4-6")
+AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", "claude-opus-4-8")
+
+
+@dataclass
+class KOLConfig:
+    kol_id: str
+    name: str
+    source: str  # "x" | "youtube"
+    handle: str = ""  # X handle（不含 @）
+    channel_url: str = ""  # YouTube 频道 URL
+    poll_days: int = 1  # 增量轮询周期（天）
+
+
+# 占位默认配置；两个 KOL 各一条。真实身份待用户提供后填入 data/kols.toml。
+DEFAULT_KOLS: dict[str, KOLConfig] = {
+    "x_blogger": KOLConfig(
+        kol_id="x_blogger",
+        name="<X blogger TBD>",
+        source="x",
+        handle="REPLACE_ME",
+    ),
+    "yt_blogger": KOLConfig(
+        kol_id="yt_blogger",
+        name="<YouTube blogger TBD>",
+        source="youtube",
+        channel_url="https://www.youtube.com/@REPLACE_ME",
+    ),
+}
+
+
+def load_kols() -> dict[str, KOLConfig]:
+    """从 data/kols.toml 读取覆盖；不存在则用占位默认。"""
+    toml_path = DATA_DIR / "kols.toml"
+    if not toml_path.exists():
+        return dict(DEFAULT_KOLS)
+    with toml_path.open("rb") as f:
+        raw = tomllib.load(f)
+    kols: dict[str, KOLConfig] = {}
+    for kol_id, cfg in raw.get("kol", {}).items():
+        kols[kol_id] = KOLConfig(kol_id=kol_id, **cfg)
+    return kols or dict(DEFAULT_KOLS)
+
+
+def anthropic_api_key() -> str | None:
+    return os.getenv("ANTHROPIC_API_KEY")
