@@ -24,6 +24,16 @@ MANUAL_DIR = DATA_DIR / "manual"  # X 抓取失败时的手动导入兜底目录
 EXTRACT_MODEL = os.getenv("DKOL_EXTRACT_MODEL", "claude-sonnet-4-6")
 AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", "claude-opus-4-8")
 
+# YouTube ingest
+# Browser to pull logged-in YouTube cookies from (clears bot-gate + member videos).
+# One of: chrome, edge, firefox, brave, chromium, vivaldi, opera, safari. Empty = no cookies.
+YT_COOKIES_BROWSER = os.getenv("DKOL_YT_BROWSER", "chrome")
+# Preferred subtitle languages, first match wins.
+YT_SUB_LANGS = os.getenv("DKOL_YT_SUB_LANGS", "zh-Hans,zh-CN,zh,zh-Hant").split(",")
+# faster-whisper model for the no-caption fallback (e.g. large-v3, medium, small).
+WHISPER_MODEL = os.getenv("DKOL_WHISPER_MODEL", "large-v3")
+WHISPER_LANG = os.getenv("DKOL_WHISPER_LANG", "zh")
+
 
 @dataclass
 class KOLConfig:

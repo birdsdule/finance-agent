@@ -139,6 +139,12 @@ class Store:
         except sqlite3.IntegrityError:
             return None  # 已存在
 
+    def existing_urls(self, kol_id: str) -> set[str]:
+        rows = self.conn.execute(
+            "SELECT url FROM raw_items WHERE kol_id=?", (kol_id,)
+        ).fetchall()
+        return {r["url"] for r in rows}
+
     def last_fetched_at(self, kol_id: str) -> datetime | None:
         row = self.conn.execute(
             "SELECT MAX(fetched_at) AS m FROM raw_items WHERE kol_id=?", (kol_id,)
