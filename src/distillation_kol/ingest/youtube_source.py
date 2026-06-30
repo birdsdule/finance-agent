@@ -28,6 +28,7 @@ class YouTubeSource:
     def __init__(self, cfg: KOLConfig):
         self.cfg = cfg
         self.browser = config.YT_COOKIES_BROWSER or None
+        self.cookiefile = config.YT_COOKIEFILE if Path(config.YT_COOKIEFILE).exists() else None
         self.sub_langs = [s.strip() for s in config.YT_SUB_LANGS if s.strip()]
 
     # ---- public API ----
@@ -45,18 +46,32 @@ class YouTubeSource:
     # ---- yt-dlp plumbing ----
     def _base_opts(self) -> dict:
         opts: dict = {"quiet": True, "no_warnings": True, "ignoreerrors": True}
-        if self.browser:
+        if self.cookiefile:
+            opts["cookiefile"] = self.cookiefile
+        elif self.browser:
             opts["cookiesfrombrowser"] = (self.browser,)
         return opts
 
-    def _list_video_ids(self, limit: int) -> list[tuple[str, str]]:
-        """Recent video IDs (newest first), metadata-only (flat)."""
+    def _extract(self, url: str, opts: dict, download: bool):
+        """Run yt-dlp; if cookies fail to load (locked/missing DB), retry without them."""
         from yt_dlp import YoutubeDL
 
+        try:
+            with YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        except Exception as e:  # noqa: BLE001
+            if "cookie" in str(e).lower() and ("cookiesfrombrowser" in opts or "cookiefile" in opts):
+                log.warning("cookie load failed (%s); retrying without cookies", e)
+                stripped = {k: v for k, v in opts.items() if k not in ("cookiesfrombrowser", "cookiefile")}
+                with YoutubeDL(stripped) as ydl:
+                    return ydl.extract_info(url, download=download)
+            raise
+
+    def _list_video_ids(self, limit: int) -> list[tuple[str, str]]:
+        """Recent video IDs (newest first), metadata-only (flat)."""
         url = self.cfg.channel_url.rstrip("/") + "/videos"
         opts = self._base_opts() | {"extract_flat": "in_playlist", "playlistend": limit}
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = self._extract(url, opts, download=False)
         entries = (info or {}).get("entries") or []
         return [(e["id"], e.get("title", "")) for e in entries if e and e.get("id")]
 
@@ -82,8 +97,6 @@ class YouTubeSource:
 
     def _download_subs(self, vid: str, tmp: Path) -> tuple[dict | None, str]:
         """Download subtitles; return (info, plain_text). Empty text if none."""
-        from yt_dlp import YoutubeDL
-
         opts = self._base_opts() | {
             "skip_download": True,
             "writesubtitles": True,
@@ -92,8 +105,7 @@ class YouTubeSource:
             "subtitlesformat": "vtt",
             "outtmpl": str(tmp / "%(id)s.%(ext)s"),
         }
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(WATCH + vid, download=True)
+        info = self._extract(WATCH + vid, opts, download=True)
         vtt = self._pick_subtitle_file(tmp, vid)
         if vtt is None:
             return info, ""
@@ -117,13 +129,10 @@ class YouTubeSource:
         except ImportError:
             log.info("faster-whisper not installed; skipping audio fallback for %s", vid)
             return ""
-        from yt_dlp import YoutubeDL
-
         audio_tmpl = str(tmp / "%(id)s.%(ext)s")
         opts = self._base_opts() | {"format": "bestaudio/best", "outtmpl": audio_tmpl}
         try:
-            with YoutubeDL(opts) as ydl:
-                ydl.extract_info(WATCH + vid, download=True)
+            self._extract(WATCH + vid, opts, download=True)
         except Exception as e:  # noqa: BLE001 - network/format errors are non-fatal
             log.warning("audio download failed for %s: %s", vid, e)
             return ""

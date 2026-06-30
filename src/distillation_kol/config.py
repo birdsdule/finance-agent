@@ -27,7 +27,11 @@ AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", "claude-opus-4-8")
 # YouTube ingest
 # Browser to pull logged-in YouTube cookies from (clears bot-gate + member videos).
 # One of: chrome, edge, firefox, brave, chromium, vivaldi, opera, safari. Empty = no cookies.
+# NOTE: the browser must be fully closed, or it locks its cookie DB (Windows).
 YT_COOKIES_BROWSER = os.getenv("DKOL_YT_BROWSER", "chrome")
+# Alternative to live browser cookies: a Netscape cookies.txt export (works while the
+# browser stays open). Takes precedence over YT_COOKIES_BROWSER when the file exists.
+YT_COOKIEFILE = os.getenv("DKOL_YT_COOKIEFILE", str(DATA_DIR / "cookies.txt"))
 # Preferred subtitle languages, first match wins.
 YT_SUB_LANGS = os.getenv("DKOL_YT_SUB_LANGS", "zh-Hans,zh-CN,zh,zh-Hant").split(",")
 # faster-whisper model for the no-caption fallback (e.g. large-v3, medium, small).
