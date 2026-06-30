@@ -65,7 +65,11 @@ class YouTubeSource:
             with YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url, download=download)
         except Exception as e:  # noqa: BLE001
-            if "cookie" in str(e).lower() and ("cookiesfrombrowser" in opts or "cookiefile" in opts):
+            msg = str(e).lower()
+            # Retry without cookies ONLY for a cookie-DB *load* failure (locked/encrypted
+            # browser store) — NOT for the bot-gate, whose message also mentions cookies.
+            cookie_load_failed = "could not copy" in msg or "failed to load cookies" in msg
+            if cookie_load_failed and ("cookiesfrombrowser" in opts or "cookiefile" in opts):
                 log.warning("cookie load failed (%s); retrying without cookies", e)
                 stripped = {k: v for k, v in opts.items() if k not in ("cookiesfrombrowser", "cookiefile")}
                 with YoutubeDL(stripped) as ydl:
