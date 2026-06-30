@@ -30,10 +30,10 @@ class XSource:
     def __init__(self, cfg: KOLConfig):
         self.cfg = cfg
 
-    def fetch_new(self, known_urls: set[str], limit: int = 50) -> list[RawItem]:
+    def fetch_new(self, known_urls: set[str], limit: int = 50, full: bool = False) -> list[RawItem]:
         items: list[RawItem] = []
         if config.TWITTERAPI_KEY:
-            items.extend(self._fetch_twitterapi(known_urls, limit))
+            items.extend(self._fetch_twitterapi(known_urls, limit, full=full))
         elif config.X_NITTER_BASE:
             items.extend(self._fetch_nitter(limit))
         items.extend(self._load_manual())
@@ -108,7 +108,7 @@ class XSource:
         return out
 
     # ---- twitterapi.io (primary when key is set) ----
-    def _fetch_twitterapi(self, known_urls: set[str], limit: int) -> list[RawItem]:
+    def _fetch_twitterapi(self, known_urls: set[str], limit: int, full: bool = False) -> list[RawItem]:
         handle = self.cfg.handle
         if not handle:
             log.warning("twitterapi: no handle configured for %s", self.cfg.kol_id)
@@ -134,7 +134,7 @@ class XSource:
             for t in tweets:
                 turl = t.get("url") or f"https://x.com/{handle}/status/{t.get('id')}"
                 if turl in known_urls:
-                    hit_known = True  # newest-first: we've caught up to stored tweets
+                    hit_known = True  # newest-first: we've reached already-stored tweets
                     continue
                 text = (t.get("text") or "").strip()
                 if not text:
@@ -142,7 +142,9 @@ class XSource:
                 out.append(self._make_item(turl, text, _parse_date(t.get("createdAt"))))
                 if limit and len(out) >= limit:
                     return out
-            if hit_known or not data.get("has_next_page"):
+            # incremental mode stops at the first known tweet; backfill (full) keeps
+            # paginating past them to reach older, not-yet-stored tweets.
+            if (hit_known and not full) or not data.get("has_next_page"):
                 break
             cursor = data.get("next_cursor") or ""
             if not cursor:

@@ -93,3 +93,22 @@ def test_twitterapi_paginates_and_stops_on_known(monkeypatch, tmp_path):
     texts = [it.text for it in items]
     assert texts == ["新推文A", "新推文B"]  # known one skipped, c2 never fetched
     assert items[0].published_at.year == 2024
+
+
+def test_twitterapi_backfill_paginates_past_known(monkeypatch, tmp_path):
+    import httpx
+    src, _ = _src(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "TWITTERAPI_KEY", "k")
+    monkeypatch.setattr(config, "TWITTERAPI_DELAY", 0)
+
+    pages = {
+        "": {"status": "success", "has_next_page": True, "next_cursor": "c1",
+             "data": {"tweets": [{"id": "9", "text": "已存", "url": "https://x.com/xguy/status/9"}]}},
+        "c1": {"status": "success", "has_next_page": False, "next_cursor": "",
+               "data": {"tweets": [{"id": "1", "text": "更老的新推文", "url": "https://x.com/xguy/status/1"}]}},
+    }
+    monkeypatch.setattr(httpx, "get", lambda url, headers=None, params=None, timeout=None: _FakeResp(pages[params.get("cursor", "")]))
+
+    # page 1 is entirely known; backfill must NOT stop — it continues to the older page.
+    items = src.fetch_new({"https://x.com/xguy/status/9"}, full=True)
+    assert [it.text for it in items] == ["更老的新推文"]

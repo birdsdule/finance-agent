@@ -12,7 +12,7 @@ from ..models import RawItem
 class Source(Protocol):
     """A content source for one KOL. Returns only items not already stored."""
 
-    def fetch_new(self, known_urls: set[str], limit: int) -> list[RawItem]: ...
+    def fetch_new(self, known_urls: set[str], limit: int, full: bool = False) -> list[RawItem]: ...
 
 
 def build_source(cfg: KOLConfig) -> Source:

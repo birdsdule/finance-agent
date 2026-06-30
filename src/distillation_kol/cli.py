@@ -57,7 +57,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     except ImportError:
         print("ingest not implemented yet (P1/P2).", file=sys.stderr)
         return 2
-    n = ingest(args.kol, limit=args.limit)
+    n = ingest(args.kol, limit=args.limit, full=args.backfill)
     print(f"Ingested {n} new raw item(s).")
     return 0
 
@@ -124,6 +124,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("ingest", help="incrementally fetch raw content")
     sp.add_argument("--kol", required=True)
     sp.add_argument("--limit", type=int, default=50, help="max new items (raise for backfill)")
+    sp.add_argument("--backfill", action="store_true",
+                    help="paginate past already-stored items to fetch older history")
     sp.set_defaults(func=cmd_ingest)
 
     sp = sub.add_parser("distill", help="extract beliefs from un-distilled raw content")

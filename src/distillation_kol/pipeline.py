@@ -12,13 +12,16 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 
-def ingest(kol_id: str, limit: int = 20) -> int:
-    """Fetch new raw content for one KOL; returns count of new items stored."""
+def ingest(kol_id: str, limit: int = 20, full: bool = False) -> int:
+    """Fetch new raw content for one KOL; returns count of new items stored.
+
+    full=True is backfill: paginate past already-stored items to reach older ones.
+    """
     cfg = load_kols()[kol_id]
     source = build_source(cfg)
     with Store(config.DB_PATH) as st:
         known = st.existing_urls(kol_id)
-        items = source.fetch_new(known, limit)
+        items = source.fetch_new(known, limit, full=full)
         n = 0
         for item in items:
             if st.add_raw_item(item) is not None:

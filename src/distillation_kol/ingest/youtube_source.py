@@ -33,7 +33,7 @@ class YouTubeSource:
         self.sub_langs = [s.strip() for s in config.YT_SUB_LANGS if s.strip()]
 
     # ---- public API ----
-    def fetch_new(self, known_urls: set[str], limit: int = 20) -> list[RawItem]:
+    def fetch_new(self, known_urls: set[str], limit: int = 20, full: bool = False) -> list[RawItem]:
         items: list[RawItem] = []
         new_ids = [(v, t) for v, t in self._list_video_ids(limit) if WATCH + v not in known_urls]
         for i, (vid, _title) in enumerate(new_ids):
