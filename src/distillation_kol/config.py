@@ -38,11 +38,24 @@ YT_SUB_LANGS = os.getenv("DKOL_YT_SUB_LANGS", "zh-Hans,zh-CN,zh,zh-Hant").split(
 # Comma-separated; "node" works if Node.js is installed. Empty disables.
 YT_JS_RUNTIME = os.getenv("DKOL_YT_JS_RUNTIME", "node")
 
-# faster-whisper model for transcription (e.g. large-v3, medium, small).
-WHISPER_MODEL = os.getenv("DKOL_WHISPER_MODEL", "large-v3")
+# Transcription backend: "azure" (Azure OpenAI Whisper) | "local" (faster-whisper) | "none".
+TRANSCRIBE_BACKEND = os.getenv("DKOL_TRANSCRIBE_BACKEND", "azure")
 WHISPER_LANG = os.getenv("DKOL_WHISPER_LANG", "zh")
-# Compute: "cuda" if you have an NVIDIA GPU, else "cpu".
-WHISPER_DEVICE = os.getenv("DKOL_WHISPER_DEVICE", "cpu")
+
+# Audio format for download. "worstaudio" picks the lowest-bitrate stream (~51k opus),
+# which keeps files well under Azure's 25 MB/request limit even for ~60 min videos,
+# and is plenty for speech recognition.
+YT_AUDIO_FORMAT = os.getenv("DKOL_YT_AUDIO_FORMAT", "worstaudio/bestaudio")
+
+# --- Azure OpenAI Whisper backend ---
+AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "")  # https://<name>.openai.azure.com
+AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY", "")
+AZURE_WHISPER_DEPLOYMENT = os.getenv("AZURE_WHISPER_DEPLOYMENT", "whisper")
+AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-06-01")
+
+# --- Local faster-whisper backend (offline fallback) ---
+WHISPER_MODEL = os.getenv("DKOL_WHISPER_MODEL", "large-v3")
+WHISPER_DEVICE = os.getenv("DKOL_WHISPER_DEVICE", "cpu")  # "cuda" if you have an NVIDIA GPU
 WHISPER_COMPUTE = os.getenv("DKOL_WHISPER_COMPUTE", "int8")
 
 

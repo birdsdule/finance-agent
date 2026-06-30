@@ -85,9 +85,9 @@ class YouTubeSource:
             tmp = Path(td)
             info, text = self._download_subs(vid, tmp)
             if not text:
-                text = self._whisper_fallback(vid, tmp)
+                text = self._transcribe_audio(vid, tmp)
             if not text:
-                log.warning("no transcript for %s (no captions, whisper unavailable)", vid)
+                log.warning("no transcript for %s (no captions, transcription off/failed)", vid)
                 return None
             published = _parse_upload_date(info)
             return RawItem(
@@ -126,15 +126,15 @@ class YouTubeSource:
                     return f
         return files[0]
 
-    def _whisper_fallback(self, vid: str, tmp: Path) -> str:
-        """Download audio and transcribe with faster-whisper, if installed."""
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError:
-            log.info("faster-whisper not installed; skipping audio fallback for %s", vid)
+    def _transcribe_audio(self, vid: str, tmp: Path) -> str:
+        """Download a compact audio stream and transcribe it (Azure/local backend)."""
+        from ..transcribe import transcribe
+
+        if (config.TRANSCRIBE_BACKEND or "none").lower() == "none":
+            log.info("transcription disabled; no transcript for %s", vid)
             return ""
         audio_tmpl = str(tmp / "%(id)s.%(ext)s")
-        opts = self._base_opts() | {"format": "bestaudio/best", "outtmpl": audio_tmpl}
+        opts = self._base_opts() | {"format": config.YT_AUDIO_FORMAT, "outtmpl": audio_tmpl}
         try:
             self._extract(WATCH + vid, opts, download=True)
         except Exception as e:  # noqa: BLE001 - network/format errors are non-fatal
@@ -143,9 +143,11 @@ class YouTubeSource:
         audio = next((p for p in tmp.glob(f"{vid}.*") if p.suffix != ".vtt"), None)
         if audio is None:
             return ""
-        model = WhisperModel(config.WHISPER_MODEL)
-        segments, _ = model.transcribe(str(audio), language=config.WHISPER_LANG)
-        return "\n".join(seg.text.strip() for seg in segments if seg.text.strip())
+        try:
+            return transcribe(audio)
+        except Exception as e:  # noqa: BLE001 - one failed transcription shouldn't kill the batch
+            log.warning("transcription failed for %s: %s", vid, e)
+            return ""
 
 
 def _parse_upload_date(info: dict | None) -> datetime | None:
