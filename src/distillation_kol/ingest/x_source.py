@@ -130,9 +130,9 @@ class XSource:
                 log.warning("twitterapi fetch failed for %s: %s", handle, e)
                 break
             if data.get("status") == "error":
-                log.warning("twitterapi error for %s: %s", handle, data.get("message"))
+                log.warning("twitterapi error for %s: %s", handle, data.get("msg") or data.get("message"))
                 break
-            tweets = data.get("tweets") or []
+            tweets = _extract_tweets(data)
             hit_known = False
             for t in tweets:
                 turl = t.get("url") or f"https://x.com/{handle}/status/{t.get('id')}"
@@ -187,6 +187,16 @@ class XSource:
             text=text,
             fetched_at=datetime.now(timezone.utc),
         )
+
+
+def _extract_tweets(payload: dict) -> list[dict]:
+    """twitterapi.io nests tweets under data.tweets (pagination fields are top-level)."""
+    block = payload.get("data")
+    if isinstance(block, dict):
+        return block.get("tweets") or []
+    if isinstance(block, list):
+        return block
+    return payload.get("tweets") or []  # defensive: tolerate a flat shape
 
 
 def _parse_date(value) -> datetime | None:

@@ -72,13 +72,14 @@ def test_twitterapi_paginates_and_stops_on_known(monkeypatch, tmp_path):
     src, _ = _src(monkeypatch, tmp_path)
     monkeypatch.setattr(config, "TWITTERAPI_KEY", "k")
 
+    # real shape: tweets nested under data.tweets, pagination at top level
     pages = {
-        "": {"tweets": [{"id": "9", "text": "新推文A", "url": "https://x.com/xguy/status/9",
-                          "createdAt": "Tue Dec 10 07:00:30 +0000 2024"}],
-             "has_next_page": True, "next_cursor": "c1", "status": "success"},
-        "c1": {"tweets": [{"id": "8", "text": "新推文B", "url": "https://x.com/xguy/status/8"},
-                          {"id": "7", "text": "旧推文", "url": "https://x.com/xguy/status/7"}],
-               "has_next_page": True, "next_cursor": "c2", "status": "success"},
+        "": {"status": "success", "has_next_page": True, "next_cursor": "c1",
+             "data": {"tweets": [{"id": "9", "text": "新推文A", "url": "https://x.com/xguy/status/9",
+                                  "createdAt": "Tue Dec 10 07:00:30 +0000 2024"}]}},
+        "c1": {"status": "success", "has_next_page": True, "next_cursor": "c2",
+               "data": {"tweets": [{"id": "8", "text": "新推文B", "url": "https://x.com/xguy/status/8"},
+                                   {"id": "7", "text": "旧推文", "url": "https://x.com/xguy/status/7"}]}},
     }
 
     def fake_get(url, headers=None, params=None, timeout=None):
