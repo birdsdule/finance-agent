@@ -37,6 +37,9 @@ YT_SUB_LANGS = os.getenv("DKOL_YT_SUB_LANGS", "zh-Hans,zh-CN,zh,zh-Hant").split(
 # JS runtime for yt-dlp's challenge solver (needed to access audio/formats).
 # Comma-separated; "node" works if Node.js is installed. Empty disables.
 YT_JS_RUNTIME = os.getenv("DKOL_YT_JS_RUNTIME", "node")
+# Seconds to wait between per-video fetches, to avoid YouTube's anti-bot throttle
+# during bulk ingest. Bumped up for large batches.
+YT_REQUEST_DELAY = float(os.getenv("DKOL_YT_REQUEST_DELAY", "4"))
 
 # Transcription backend: "azure" (Azure OpenAI Whisper) | "local" (faster-whisper) | "none".
 TRANSCRIBE_BACKEND = os.getenv("DKOL_TRANSCRIBE_BACKEND", "azure")

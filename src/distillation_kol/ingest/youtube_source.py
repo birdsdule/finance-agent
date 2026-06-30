@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,10 +35,10 @@ class YouTubeSource:
     # ---- public API ----
     def fetch_new(self, known_urls: set[str], limit: int = 20) -> list[RawItem]:
         items: list[RawItem] = []
-        for vid, _title in self._list_video_ids(limit):
-            url = WATCH + vid
-            if url in known_urls:
-                continue
+        new_ids = [(v, t) for v, t in self._list_video_ids(limit) if WATCH + v not in known_urls]
+        for i, (vid, _title) in enumerate(new_ids):
+            if i > 0 and config.YT_REQUEST_DELAY > 0:
+                time.sleep(config.YT_REQUEST_DELAY)  # pace requests to dodge throttling
             item = self._fetch_one(vid)
             if item is not None:
                 items.append(item)
