@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,22 +113,18 @@ class XSource:
         if not handle:
             log.warning("twitterapi: no handle configured for %s", self.cfg.kol_id)
             return []
-        import httpx
-
         url = f"{config.TWITTERAPI_BASE.rstrip('/')}/twitter/user/last_tweets"
         headers = {"X-API-Key": config.TWITTERAPI_KEY}
         out: list[RawItem] = []
         cursor = ""
-        for _ in range(500):  # hard page cap (20 tweets/page) to avoid runaway loops
+        for page in range(500):  # hard page cap (20 tweets/page) to avoid runaway loops
+            if page > 0 and config.TWITTERAPI_DELAY > 0:
+                time.sleep(config.TWITTERAPI_DELAY)  # stay under free-tier QPS
             params = {"userName": handle}
             if cursor:
                 params["cursor"] = cursor
-            try:
-                r = httpx.get(url, headers=headers, params=params, timeout=30)
-                r.raise_for_status()
-                data = r.json()
-            except Exception as e:  # noqa: BLE001 - network/quota errors are non-fatal
-                log.warning("twitterapi fetch failed for %s: %s", handle, e)
+            data = self._get_with_retry(url, headers, params)
+            if data is None:
                 break
             if data.get("status") == "error":
                 log.warning("twitterapi error for %s: %s", handle, data.get("msg") or data.get("message"))
@@ -151,6 +148,24 @@ class XSource:
             if not cursor:
                 break
         return out
+
+    def _get_with_retry(self, url: str, headers: dict, params: dict, retries: int = 4) -> dict | None:
+        """GET with exponential backoff on 429 (free-tier rate limit). None on failure."""
+        import httpx
+
+        for attempt in range(retries):
+            try:
+                r = httpx.get(url, headers=headers, params=params, timeout=30)
+                if r.status_code == 429:
+                    time.sleep(config.TWITTERAPI_DELAY * (attempt + 2))
+                    continue
+                r.raise_for_status()
+                return r.json()
+            except Exception as e:  # noqa: BLE001 - network errors are non-fatal
+                log.warning("twitterapi request failed (attempt %d): %s", attempt + 1, e)
+                time.sleep(config.TWITTERAPI_DELAY * (attempt + 1))
+        log.warning("twitterapi giving up after %d retries", retries)
+        return None
 
     # ---- nitter (best-effort) ----
     def _fetch_nitter(self, limit: int) -> list[RawItem]:

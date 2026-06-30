@@ -61,6 +61,7 @@ def test_parse_date_formats():
 class _FakeResp:
     def __init__(self, payload):
         self._p = payload
+        self.status_code = 200
     def raise_for_status(self):
         pass
     def json(self):
@@ -71,6 +72,7 @@ def test_twitterapi_paginates_and_stops_on_known(monkeypatch, tmp_path):
     import httpx
     src, _ = _src(monkeypatch, tmp_path)
     monkeypatch.setattr(config, "TWITTERAPI_KEY", "k")
+    monkeypatch.setattr(config, "TWITTERAPI_DELAY", 0)  # no real sleeps in tests
 
     # real shape: tweets nested under data.tweets, pagination at top level
     pages = {
