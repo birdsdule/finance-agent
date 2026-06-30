@@ -7,30 +7,21 @@ from ..config import load_kols
 from .kol_agent import answer
 
 
-def _client():
-    import anthropic
+def debate(question: str, call=None) -> str:
+    if call is None:
+        from ..llm import call_text as call
 
-    return anthropic.Anthropic()
-
-
-def debate(question: str, client=None) -> str:
-    client = client or _client()
     kols = load_kols()
     answers: dict[str, str] = {}
     for kol_id, cfg in kols.items():
-        answers[cfg.name] = answer(kol_id, question, client=client)
+        answers[cfg.name] = answer(kol_id, question, call=call)
 
     blocks = "\n\n".join(f"### {name}\n{text}" for name, text in answers.items())
-    synth_prompt = (
-        f"Two investing KOLs answered the same question:\n\nQuestion: {question}\n\n"
-        f"{blocks}\n\n"
-        "Write a concise comparison: where do they agree, where do they diverge, and "
-        "what drives the difference in their frameworks? Keep each side's quotes intact."
-    )
-    resp = client.messages.create(
+    synth = call(
+        "You compare two investing KOLs' answers objectively.",
+        f"Question: {question}\n\n{blocks}\n\n"
+        "Write a concise comparison: where they agree, where they diverge, and what "
+        "drives the difference in their frameworks. Keep each side's quotes intact.",
         model=config.AGENT_MODEL,
-        max_tokens=1500,
-        messages=[{"role": "user", "content": synth_prompt}],
     )
-    synthesis = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text")
-    return f"{blocks}\n\n### 对比 / Comparison\n{synthesis}"
+    return f"{blocks}\n\n### 对比 / Comparison\n{synth}"

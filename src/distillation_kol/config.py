@@ -20,9 +20,18 @@ DATA_DIR = Path(os.getenv("DKOL_DATA_DIR", ROOT / "data"))
 DB_PATH = Path(os.getenv("DKOL_DB_PATH", DATA_DIR / "dkol.db"))
 MANUAL_DIR = DATA_DIR / "manual"  # X 抓取失败时的手动导入兜底目录
 
-# 模型：抽取用便宜模型，persona/对账用强模型
-EXTRACT_MODEL = os.getenv("DKOL_EXTRACT_MODEL", "claude-sonnet-4-6")
-AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", "claude-opus-4-8")
+# --- LLM provider (distillation + agents) ---
+# "maestro"/"openai": OpenAI-compatible endpoint (e.g. local Agent Maestro serving
+# Claude — no public Anthropic key needed). "azure": Azure OpenAI. "anthropic": direct.
+LLM_PROVIDER = os.getenv("DKOL_LLM_PROVIDER", "maestro")
+# Local Agent Maestro defaults (mirrors Ev2PipeGen_Agent_New).
+MAESTRO_BASE_URL = os.getenv("DKOL_MAESTRO_BASE_URL", "http://localhost:23333/api/openai/v1")
+MAESTRO_API_KEY = os.getenv("DKOL_MAESTRO_API_KEY", "agent-maestro-local")
+# Model id as the gateway names it (set to whatever Claude id your Maestro exposes).
+LLM_MODEL = os.getenv("DKOL_LLM_MODEL", "claude-sonnet-4-5")
+# Per-role overrides default to LLM_MODEL.
+EXTRACT_MODEL = os.getenv("DKOL_EXTRACT_MODEL", LLM_MODEL)
+AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", LLM_MODEL)
 
 # YouTube ingest
 # Browser to pull logged-in YouTube cookies from (clears bot-gate + member videos).

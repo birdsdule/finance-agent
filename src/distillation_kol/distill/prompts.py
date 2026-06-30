@@ -48,10 +48,23 @@ sponsor reads, and pure restatements of price.
 """
 
 
+JSON_INSTRUCTION = """\
+Return ONLY a JSON object of this exact shape (no prose, no code fences):
+{"beliefs": [{"type": "...", "subject": "...", "statement": "...", "stance": "...",
+  "quote": "...", "confidence": 0.0}]}
+- type ∈ philosophy | framework | position | prediction | risk | watchlist
+- stance ∈ bullish | bearish | neutral | na   (na for philosophy/framework/risk)
+- quote: verbatim snippet in the ORIGINAL language
+- confidence ∈ 0.0–1.0
+If nothing substantive, return {"beliefs": []}.
+"""
+
+
 def build_user_prompt(item: RawItem, chunk: str) -> str:
     when = item.published_at.date().isoformat() if item.published_at else "unknown date"
     return (
         f"Source: {item.source.value} | {item.url} | published {when}\n"
-        f"Extract belief units from the transcript below.\n\n"
+        f"Extract belief units from the content below.\n\n"
+        f"{JSON_INSTRUCTION}\n"
         f"---\n{chunk}\n---"
     )

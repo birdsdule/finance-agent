@@ -86,7 +86,7 @@ Put the two outputs into `.env` as `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API
 
 ```bash
 cd distillation-KOL
-python -m pip install -e ".[azure]"     # installs the openai SDK
+python -m pip install -e .               # openai SDK is a core dep
 python - <<'PY'
 from pathlib import Path
 from distillation_kol import transcribe
