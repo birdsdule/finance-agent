@@ -34,9 +34,16 @@ YT_COOKIES_BROWSER = os.getenv("DKOL_YT_BROWSER", "chrome")
 YT_COOKIEFILE = os.getenv("DKOL_YT_COOKIEFILE", str(DATA_DIR / "cookies.txt"))
 # Preferred subtitle languages, first match wins.
 YT_SUB_LANGS = os.getenv("DKOL_YT_SUB_LANGS", "zh-Hans,zh-CN,zh,zh-Hant").split(",")
-# faster-whisper model for the no-caption fallback (e.g. large-v3, medium, small).
+# JS runtime for yt-dlp's challenge solver (needed to access audio/formats).
+# Comma-separated; "node" works if Node.js is installed. Empty disables.
+YT_JS_RUNTIME = os.getenv("DKOL_YT_JS_RUNTIME", "node")
+
+# faster-whisper model for transcription (e.g. large-v3, medium, small).
 WHISPER_MODEL = os.getenv("DKOL_WHISPER_MODEL", "large-v3")
 WHISPER_LANG = os.getenv("DKOL_WHISPER_LANG", "zh")
+# Compute: "cuda" if you have an NVIDIA GPU, else "cpu".
+WHISPER_DEVICE = os.getenv("DKOL_WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE = os.getenv("DKOL_WHISPER_COMPUTE", "int8")
 
 
 @dataclass

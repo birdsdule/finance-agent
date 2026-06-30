@@ -19,6 +19,7 @@ dependencies = [
 ingest = [
     "youtube-transcript-api>=0.6",
     "yt-dlp>=2024.0",
+    "yt-dlp-ejs>=0.1",       # local JS challenge solver (needs Node.js on PATH)
     "faster-whisper>=1.0",
 ]
 schedule = [

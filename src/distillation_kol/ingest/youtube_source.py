@@ -50,6 +50,10 @@ class YouTubeSource:
             opts["cookiefile"] = self.cookiefile
         elif self.browser:
             opts["cookiesfrombrowser"] = (self.browser,)
+        runtimes = [r.strip() for r in (config.YT_JS_RUNTIME or "").split(",") if r.strip()]
+        if runtimes:
+            # Needed so yt-dlp can solve YouTube's JS challenge and expose audio formats.
+            opts["js_runtimes"] = {r: {"path": None} for r in runtimes}
         return opts
 
     def _extract(self, url: str, opts: dict, download: bool):
