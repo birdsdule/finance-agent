@@ -103,6 +103,10 @@ def load_kols() -> dict[str, KOLConfig]:
 
 
 # --- X (Twitter) ingest ---
+# twitterapi.io: cheap pay-per-result tweet fetching ($0.15/1k, free starter credits).
+# Set the key to enable automatic fetching; takes precedence over nitter/manual.
+TWITTERAPI_KEY = os.getenv("TWITTERAPI_KEY", "")
+TWITTERAPI_BASE = os.getenv("TWITTERAPI_BASE", "https://api.twitterapi.io")
 # Optional nitter instance base URL for best-effort scraping (most public ones are
 # dead, so manual import is the reliable path). Empty = skip nitter.
 X_NITTER_BASE = os.getenv("DKOL_X_NITTER_BASE", "")

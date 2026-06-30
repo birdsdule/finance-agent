@@ -1,7 +1,31 @@
 # X (Twitter) ingest
 
-X's API is paid/restricted and most public nitter instances are dead, so the
-reliable path is **manual import**. Drop hand-exported tweets into:
+Three ways to get tweets, tried in this order: **twitterapi.io** (auto, if a key is
+set) → **nitter** (if a base URL is set) → **manual import** (always). The official X
+API is pay-per-use and ~13-30x pricier than twitterapi.io, so it's not wired in.
+
+## Recommended: twitterapi.io (auto, cheap)
+
+Pay-per-result tweet fetching — $0.15 / 1,000 tweets, free starter credits, no monthly
+minimum. Best for starting small.
+
+1. Sign up at twitterapi.io → copy your API key.
+2. In `.env`: `TWITTERAPI_KEY=...`
+3. In `data/kols.toml`, set the handle:
+   ```toml
+   [kol.x_blogger]
+   source = "x"
+   handle = "the_handle"   # without @
+   ```
+4. Backfill, then it's incremental (stops once it reaches already-stored tweets):
+   ```bash
+   python -m distillation_kol.cli ingest --kol x_blogger --limit 1000   # backfill
+   python -m distillation_kol.cli ingest --kol x_blogger                # daily incremental
+   ```
+
+## Fallback: manual import
+
+If you don't set a twitterapi key, drop hand-exported tweets into:
 
 ```
 data/manual/<kol_id>/        e.g. data/manual/x_blogger/

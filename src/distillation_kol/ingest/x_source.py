@@ -31,7 +31,9 @@ class XSource:
 
     def fetch_new(self, known_urls: set[str], limit: int = 50) -> list[RawItem]:
         items: list[RawItem] = []
-        if config.X_NITTER_BASE:
+        if config.TWITTERAPI_KEY:
+            items.extend(self._fetch_twitterapi(known_urls, limit))
+        elif config.X_NITTER_BASE:
             items.extend(self._fetch_nitter(limit))
         items.extend(self._load_manual())
         # de-dup against what's already stored and within this batch
@@ -102,6 +104,52 @@ class XSource:
         for i, block in enumerate(b for b in blocks if b):
             url = f"manual://{self.cfg.kol_id}/{path.name}#{i}"
             out.append(self._make_item(url, block, None))
+        return out
+
+    # ---- twitterapi.io (primary when key is set) ----
+    def _fetch_twitterapi(self, known_urls: set[str], limit: int) -> list[RawItem]:
+        handle = self.cfg.handle
+        if not handle:
+            log.warning("twitterapi: no handle configured for %s", self.cfg.kol_id)
+            return []
+        import httpx
+
+        url = f"{config.TWITTERAPI_BASE.rstrip('/')}/twitter/user/last_tweets"
+        headers = {"X-API-Key": config.TWITTERAPI_KEY}
+        out: list[RawItem] = []
+        cursor = ""
+        for _ in range(500):  # hard page cap (20 tweets/page) to avoid runaway loops
+            params = {"userName": handle}
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                r = httpx.get(url, headers=headers, params=params, timeout=30)
+                r.raise_for_status()
+                data = r.json()
+            except Exception as e:  # noqa: BLE001 - network/quota errors are non-fatal
+                log.warning("twitterapi fetch failed for %s: %s", handle, e)
+                break
+            if data.get("status") == "error":
+                log.warning("twitterapi error for %s: %s", handle, data.get("message"))
+                break
+            tweets = data.get("tweets") or []
+            hit_known = False
+            for t in tweets:
+                turl = t.get("url") or f"https://x.com/{handle}/status/{t.get('id')}"
+                if turl in known_urls:
+                    hit_known = True  # newest-first: we've caught up to stored tweets
+                    continue
+                text = (t.get("text") or "").strip()
+                if not text:
+                    continue
+                out.append(self._make_item(turl, text, _parse_date(t.get("createdAt"))))
+                if limit and len(out) >= limit:
+                    return out
+            if hit_known or not data.get("has_next_page"):
+                break
+            cursor = data.get("next_cursor") or ""
+            if not cursor:
+                break
         return out
 
     # ---- nitter (best-effort) ----
