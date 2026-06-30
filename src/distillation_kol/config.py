@@ -102,5 +102,16 @@ def load_kols() -> dict[str, KOLConfig]:
     return kols or dict(DEFAULT_KOLS)
 
 
+# --- X (Twitter) ingest ---
+# Optional nitter instance base URL for best-effort scraping (most public ones are
+# dead, so manual import is the reliable path). Empty = skip nitter.
+X_NITTER_BASE = os.getenv("DKOL_X_NITTER_BASE", "")
+
+
+def manual_dir_for(kol_id: str) -> Path:
+    """Drop-folder for hand-exported X content: data/manual/<kol_id>/*.jsonl|json|txt."""
+    return MANUAL_DIR / kol_id
+
+
 def anthropic_api_key() -> str | None:
     return os.getenv("ANTHROPIC_API_KEY")
