@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 
 from . import config
 from .config import load_kols
@@ -12,21 +13,41 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 
-def ingest(kol_id: str, limit: int = 20, full: bool = False) -> int:
-    """Fetch new raw content for one KOL; returns count of new items stored.
+def ingest(kol_id: str, limit: int = 20, full: bool = False,
+           files: list[str] | None = None, directory: str | None = None) -> int:
+    """Fetch new raw content for one KOL; returns count of new items stored."""
+    return len(ingest_days(kol_id, limit=limit, full=full, files=files, directory=directory))
 
-    full=True is backfill: paginate past already-stored items to reach older ones.
+
+def ingest_days(kol_id: str, limit: int = 20, full: bool = False,
+                files: list[str] | None = None, directory: str | None = None) -> list[date]:
+    """Like `ingest`, but returns the published dates of the newly-stored items
+    (so callers can auto-generate a briefing for each affected day).
+
+    full=True is backfill; files/directory import local audio/transcript files
+    (the bot-gate-proof path for YouTube).
     """
     cfg = load_kols()[kol_id]
     source = build_source(cfg)
+    days: list[date] = []
     with Store(config.DB_PATH) as st:
         known = st.existing_urls(kol_id)
-        items = source.fetch_new(known, limit, full=full)
-        n = 0
+        if directory:
+            importer = getattr(source, "import_dir", None)
+            if importer is None:
+                raise ValueError(f"--dir import is not supported for source '{cfg.source}'")
+            items = importer(directory, known)
+        elif files:
+            importer = getattr(source, "import_files", None)
+            if importer is None:
+                raise ValueError(f"--file import is not supported for source '{cfg.source}'")
+            items = importer(files, known)
+        else:
+            items = source.fetch_new(known, limit, full=full)
         for item in items:
-            if st.add_raw_item(item) is not None:
-                n += 1
-    return n
+            if st.add_raw_item(item) is not None and item.published_at is not None:
+                days.append(item.published_at.date())
+    return days
 
 
 def distill(kol_id: str) -> int:

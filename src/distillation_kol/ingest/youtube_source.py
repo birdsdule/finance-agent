@@ -10,6 +10,7 @@ Full-video download (tier 3) is intentionally out of scope.
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -19,10 +20,29 @@ from .. import config
 from ..config import KOLConfig
 from ..models import RawItem, Source as SourceEnum
 from .base import vtt_to_text
+from .spoken_date import extract_spoken_date
 
 log = logging.getLogger(__name__)
 
 WATCH = "https://www.youtube.com/watch?v="
+
+# Manual-import file types (data/manual/<kol_id>/): audio gets transcribed;
+# transcript/subtitle files are used as-is.
+_AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".webm", ".wav", ".aac", ".flac", ".ogg", ".mp4"}
+_TRANSCRIPT_EXTS = {".txt", ".vtt", ".srt"}
+
+_DATE_RE = re.compile(r"(\d{4})[-_.]?(\d{2})[-_.]?(\d{2})")
+
+
+def _date_from_name(name: str) -> datetime | None:
+    """Best-effort published date from a filename prefix like '2026-06-30_title.m4a'."""
+    m = _DATE_RE.search(name)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 class YouTubeSource:
@@ -35,14 +55,124 @@ class YouTubeSource:
     # ---- public API ----
     def fetch_new(self, known_urls: set[str], limit: int = 20, full: bool = False) -> list[RawItem]:
         items: list[RawItem] = []
-        new_ids = [(v, t) for v, t in self._list_video_ids(limit) if WATCH + v not in known_urls]
+        # Online path: list + fetch each video. If YouTube bot-gates the channel
+        # listing entirely, degrade gracefully to manual import rather than crashing.
+        try:
+            new_ids = [(v, t) for v, t in self._list_video_ids(limit) if WATCH + v not in known_urls]
+        except Exception as e:  # noqa: BLE001 - bot-gate / network; manual import still works
+            log.warning("online video listing failed (%s); relying on manual import", e)
+            new_ids = []
         for i, (vid, _title) in enumerate(new_ids):
             if i > 0 and config.YT_REQUEST_DELAY > 0:
                 time.sleep(config.YT_REQUEST_DELAY)  # pace requests to dodge throttling
             item = self._fetch_one(vid)
             if item is not None:
                 items.append(item)
-        return items
+        # Manual import fallback/supplement: hand-dropped audio or transcript files.
+        items.extend(self._load_manual(known_urls))
+        # de-dup within this batch (downstream also dedups by content hash)
+        seen = set(known_urls)
+        unique: list[RawItem] = []
+        for it in items:
+            if it.url in seen:
+                continue
+            seen.add(it.url)
+            unique.append(it)
+        return unique
+
+    # ---- manual import (bot-gate-proof fallback) ----
+    def _load_manual(self, known_urls: set[str]) -> list[RawItem]:
+        """Ingest hand-dropped files from data/manual/<kol_id>/.
+
+        Supports audio (transcribed via the configured backend) and ready-made
+        transcript/subtitle files. Files whose derived url is already stored are
+        skipped BEFORE transcription, so re-running never re-pays for Whisper.
+        """
+        folder = config.manual_dir_for(self.cfg.kol_id)
+        if not folder.exists():
+            return []
+        out: list[RawItem] = []
+        for path in sorted(folder.iterdir()):
+            item = self._item_from_file(path, known_urls)
+            if item is not None:
+                out.append(item)
+        return out
+
+    def import_files(self, paths: list[str], known_urls: set[str]):
+        """Yield a RawItem per importable audio/transcript file, one at a time, so the
+        caller can persist each before the next is transcribed (crash-safe batches).
+        Used by `ingest --file`/`--dir`."""
+        media = [Path(p) for p in paths if Path(p).suffix.lower() in _AUDIO_EXTS | _TRANSCRIPT_EXTS]
+        total = len(media)
+        for done, path in enumerate(media, 1):
+            if not path.exists():
+                log.warning("import: not found: %s", path)
+                continue
+            log.info("[%d/%d] processing %s", done, total, path.name)
+            item = self._item_from_file(path, known_urls)
+            if item is None:
+                log.info("[%d/%d] skipped (already stored or empty): %s", done, total, path.name)
+                continue
+            log.info("[%d/%d] transcribed %s -> %s (%d chars)",
+                     done, total, path.name, item.published_at.date() if item.published_at else "n.d.",
+                     len(item.text))
+            yield item
+
+    def import_dir(self, directory: str, known_urls: set[str]):
+        """Yield a RawItem per audio/transcript file in a folder (filename order)."""
+        folder = Path(directory)
+        if not folder.is_dir():
+            log.warning("import --dir: not a directory: %s", folder)
+            return
+        yield from self.import_files([str(p) for p in sorted(folder.iterdir())], known_urls)
+
+    def _item_from_file(self, path: Path, known_urls: set[str]) -> RawItem | None:
+        """Turn one audio/transcript file into a RawItem (skip unknown types & already-stored)."""
+        if not path.is_file():
+            return None
+        ext = path.suffix.lower()
+        if ext not in _AUDIO_EXTS and ext not in _TRANSCRIPT_EXTS:
+            return None
+        url = f"manual://{self.cfg.kol_id}/{path.name}"
+        if url in known_urls:
+            return None  # already ingested; don't re-read / re-transcribe
+        text = self._read_manual_file(path, ext)
+        if not text:
+            return None
+        # Prefer the date the KOL speaks aloud (the real market day) over the filename.
+        # Anchor the year to the filename date, or the file's mtime when the filename
+        # carries no date (Whisper mishears the spoken year, so we never trust it alone).
+        filename_date = _date_from_name(path.name)
+        anchor = filename_date or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date()
+        spoken = extract_spoken_date(text, anchor=anchor)
+        published = spoken or filename_date or anchor
+        if spoken is not None:
+            log.info("%s: using spoken date %s (filename date was %s)",
+                     path.name, spoken, filename_date)
+        return RawItem(
+            kol_id=self.cfg.kol_id,
+            source=SourceEnum.YOUTUBE,
+            url=url,
+            published_at=published,
+            text=text,
+            fetched_at=datetime.now(timezone.utc),
+        )
+
+    def _read_manual_file(self, path: Path, ext: str) -> str:
+        if ext in _TRANSCRIPT_EXTS:
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+            return vtt_to_text(raw) if ext in {".vtt", ".srt"} else raw.strip()
+        # audio -> transcribe via the configured backend (Azure/local)
+        from ..transcribe import transcribe
+        if (config.TRANSCRIBE_BACKEND or "none").lower() == "none":
+            log.info("transcription disabled; skipping manual audio %s", path.name)
+            return ""
+        try:
+            return transcribe(path)
+        except Exception as e:  # noqa: BLE001 - one bad file shouldn't kill the batch
+            log.warning("manual transcription failed for %s: %s", path.name, e)
+            return ""
+
 
     # ---- yt-dlp plumbing ----
     def _base_opts(self) -> dict:
@@ -94,7 +224,15 @@ class YouTubeSource:
             if not text:
                 log.warning("no transcript for %s (no captions, transcription off/failed)", vid)
                 return None
-            published = _parse_upload_date(info)
+            upload = _parse_upload_date(info)
+            anchor = upload.date() if upload else None
+            spoken = extract_spoken_date(text, anchor=anchor)
+            published = None
+            if spoken is not None:
+                from datetime import datetime as _dt
+                published = _dt(spoken.year, spoken.month, spoken.day, tzinfo=timezone.utc)
+            else:
+                published = upload
             return RawItem(
                 kol_id=self.cfg.kol_id,
                 source=SourceEnum.YOUTUBE,
