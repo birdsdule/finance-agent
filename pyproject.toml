@@ -21,12 +21,19 @@ ingest = [
     "yt-dlp>=2024.0",
     "yt-dlp-ejs>=0.1",       # local JS challenge solver (needs Node.js on PATH)
     "faster-whisper>=1.0",
+    "imageio-ffmpeg>=0.5",   # bundled static ffmpeg: shrink big recordings for Whisper
 ]
 anthropic = [
     "anthropic>=0.40",      # only needed if DKOL_LLM_PROVIDER=anthropic (direct API)
 ]
 schedule = [
     "apscheduler>=3.10",
+]
+viz = [
+    "streamlit>=1.36",
+    "pandas>=2.0",
+    "yfinance>=0.2.40",
+    "plotly>=5.20",
 ]
 dev = [
     "pytest>=8",

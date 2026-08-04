@@ -22,6 +22,13 @@ venv/
 # Runtime data (db, fetched content, per-user kol config)
 data/
 
+# Per-call ask/debate consult reports (local daily digests)
+consults/
+
 # IDE
 .vscode/
 .idea/
+
+# Agent tooling / skills (personal, not project code)
+.agents/
+.claude/

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -19,6 +19,11 @@ ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("DKOL_DATA_DIR", ROOT / "data"))
 DB_PATH = Path(os.getenv("DKOL_DB_PATH", DATA_DIR / "dkol.db"))
 MANUAL_DIR = DATA_DIR / "manual"  # X 抓取失败时的手动导入兜底目录
+# Per-call ask/debate reports (gitignored). Grouped by day so they double as a daily digest.
+CONSULT_DIR = Path(os.getenv("DKOL_CONSULT_DIR", ROOT / "consults"))
+# Persistent daily-briefing cache (gitignored via data/). Generated once per (kol, day)
+# then read back — repeated dashboard views / `dkol brief` runs won't re-hit the LLM.
+BRIEF_CACHE_DIR = Path(os.getenv("DKOL_BRIEF_CACHE_DIR", DATA_DIR / "briefings"))
 
 # --- LLM provider (distillation + agents) ---
 # "maestro"/"openai": OpenAI-compatible endpoint (e.g. local Agent Maestro serving
@@ -29,9 +34,24 @@ MAESTRO_BASE_URL = os.getenv("DKOL_MAESTRO_BASE_URL", "http://localhost:23333/ap
 MAESTRO_API_KEY = os.getenv("DKOL_MAESTRO_API_KEY", "agent-maestro-local")
 # Model id as the gateway names it (set to whatever Claude id your Maestro exposes).
 LLM_MODEL = os.getenv("DKOL_LLM_MODEL", "claude-sonnet-4-5")
+# Per-call request timeout (seconds). Without this the OpenAI client waits ~10 min on a
+# stalled gateway; a shorter cap lets our retry loop recover from an occasional hang.
+LLM_TIMEOUT = float(os.getenv("DKOL_LLM_TIMEOUT", "120"))
 # Per-role overrides default to LLM_MODEL.
 EXTRACT_MODEL = os.getenv("DKOL_EXTRACT_MODEL", LLM_MODEL)
 AGENT_MODEL = os.getenv("DKOL_AGENT_MODEL", LLM_MODEL)
+RESEARCH_MODEL = os.getenv("DKOL_RESEARCH_MODEL", LLM_MODEL)
+
+# --- Web research (Tavily) ---
+# Tavily is an LLM-oriented search API. Plain REST via httpx (a core dep), so no extra
+# package. Set the key to enable `dkol research` live web lookups.
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+TAVILY_BASE = os.getenv("TAVILY_BASE", "https://api.tavily.com")
+# Max Tavily results kept per search query.
+RESEARCH_MAX_RESULTS = int(os.getenv("DKOL_RESEARCH_MAX_RESULTS", "5"))
+# Bound the synthesis prompt so the gateway doesn't stall on a huge request.
+RESEARCH_MAX_QUERIES = int(os.getenv("DKOL_RESEARCH_MAX_QUERIES", "6"))
+RESEARCH_MAX_SOURCES = int(os.getenv("DKOL_RESEARCH_MAX_SOURCES", "8"))
 
 # YouTube ingest
 # Browser to pull logged-in YouTube cookies from (clears bot-gate + member videos).
