@@ -1,0 +1,87 @@
+from datetime import date, datetime, timezone
+
+from distillation_kol import briefing, config
+from distillation_kol.config import KOLConfig
+from distillation_kol.models import RawItem, Source
+from distillation_kol.store import Store
+
+
+def _seed(db):
+    with Store(db) as st:
+        st.add_raw_item(RawItem(
+            kol_id="yt_blogger", source=Source.YOUTUBE, url="manual://yt_blogger/a.mp4",
+            published_at=datetime(2026, 8, 3, tzinfo=timezone.utc), text="大盘今天大涨，我看多英伟达。",
+        ))
+        st.add_raw_item(RawItem(
+            kol_id="yt_blogger", source=Source.YOUTUBE, url="manual://yt_blogger/old.mp4",
+            published_at=datetime(2026, 7, 1, tzinfo=timezone.utc), text="旧的一期。",
+        ))
+
+
+def test_build_briefing_latest_day(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed(db)
+    monkeypatch.setattr(config, "DB_PATH", db)
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(briefing, "load_kols",
+                        lambda: {"yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube")})
+
+    seen = {}
+
+    def fake_call(system, user, model=None, max_tokens=None):
+        seen["system"] = system
+        seen["user"] = user
+        return "## 📌 一句话概述\n大涨看多英伟达。"
+
+    res = briefing.build_briefing("yt_blogger", call=fake_call)
+    assert res.day == date(2026, 8, 3)  # picked the latest imported day, not 7-1
+    assert res.cached is False           # first call generates
+    assert "英伟达" in res.text
+    assert "看多英伟达" in seen["user"]      # that day's transcript fed to the model
+    assert "旧的一期" not in seen["user"]     # older day excluded
+    assert res.video_urls == ["manual://yt_blogger/a.mp4"]
+
+
+def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
+    """Second call reads the on-disk cache and does NOT hit the LLM; force bypasses."""
+    db = tmp_path / "t.db"
+    _seed(db)
+    monkeypatch.setattr(config, "DB_PATH", db)
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(briefing, "load_kols",
+                        lambda: {"yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube")})
+
+    calls = {"n": 0}
+
+    def counting_call(system, user, model=None, max_tokens=None):
+        calls["n"] += 1
+        return f"## 概述\n生成第 {calls['n']} 次"
+
+    first = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3), call=counting_call)
+    assert first.cached is False and calls["n"] == 1
+    assert (tmp_path / "briefings" / "yt_blogger_2026-08-03.md").exists()
+
+    second = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3), call=counting_call)
+    assert second.cached is True and calls["n"] == 1     # no new LLM call
+    assert second.text == first.text                      # served from cache
+
+    forced = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3),
+                                     call=counting_call, force=True)
+    assert forced.cached is False and calls["n"] == 2     # force regenerates
+    assert "第 2 次" in forced.text
+
+
+def test_build_briefing_specific_day_empty(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed(db)
+    monkeypatch.setattr(config, "DB_PATH", db)
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(briefing, "load_kols",
+                        lambda: {"yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube")})
+
+    def boom(*a, **k):
+        raise AssertionError("LLM should not be called when the day has no video")
+
+    res = briefing.build_briefing("yt_blogger", day=date(2026, 1, 1), call=boom)
+    assert res.day == date(2026, 1, 1) and res.video_urls == []
+    assert "没有已导入的视频" in res.text
