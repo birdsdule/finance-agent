@@ -1,0 +1,123 @@
+"""Headless smoke test of the Streamlit dashboard via streamlit's AppTest.
+
+Verifies the app script runs end-to-end without raising and produces tabs from a
+seeded database — no browser, no manual clicking.
+"""
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("streamlit")
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+from distillation_kol import config  # noqa: E402
+
+DASHBOARD = Path(config.__file__).resolve().parent / "analytics" / "dashboard.py"
+
+
+def _seed_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE beliefs (kol_id TEXT, subject TEXT, stance TEXT,
+        statement TEXT, quote TEXT, effective_date TEXT, source_url TEXT, status TEXT)""")
+    conn.executemany("INSERT INTO beliefs VALUES (?,?,?,?,?,?,?,?)", [
+        ("yt_blogger", "SPY", "bullish", "665-686 entry zone", "支撑665", "2026-06-25", "u1", "active"),
+        ("yt_blogger", "NVDA", "bullish", "reclaim 175 support", "支撑175", "2026-06-27", "u2", "active"),
+        ("yt_blogger", "NVDA", "bearish", "resistance at 200", "压力200", "2026-07-10", "u3", "superseded"),
+    ])
+    conn.commit()
+    conn.close()
+
+
+def test_dashboard_renders_tabs(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed_db(db)
+    # dashboard reads config.DB_PATH by default when no --db arg is parsed
+    monkeypatch.setattr(config, "DB_PATH", db)
+    # keep the smoke test offline: stub the price fetch so it falls back to sentiment
+    import pandas as pd
+    from distillation_kol.analytics import prices
+    monkeypatch.setattr(prices, "fetch_prices",
+                        lambda *a, **k: pd.DataFrame(columns=["Date", "Close"]))
+
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+    assert not at.exception
+    # a market tab + at least one stock tab (NVDA / SPY) should be present
+    assert len(at.tabs) >= 2
+    body = " ".join(str(m.value) for m in at.markdown)
+    assert "观点面板" in body  # hero header rendered
+
+
+def test_price_chart_builds_candlestick(monkeypatch):
+    """Offline: with a seeded OHLC frame, _price_chart returns a Plotly candlestick
+    figure carrying his support/resistance lines, price labels and stance markers."""
+    import pandas as pd
+    import plotly.graph_objects as go
+    from datetime import date
+
+    from distillation_kol.analytics import StockNote, dashboard
+
+    ohlc = pd.DataFrame({
+        "Date": pd.to_datetime(["2026-06-20", "2026-06-21", "2026-06-22",
+                                "2026-06-23", "2026-06-24"]),
+        "Open": [170, 172, 174, 176, 178],
+        "High": [175, 177, 179, 181, 183],
+        "Low": [168, 170, 172, 174, 176],
+        "Close": [173, 175, 177, 179, 181],
+    })
+    monkeypatch.setattr(dashboard, "_cached_prices", lambda sym, s, e: ohlc)
+
+    notes = [
+        StockNote(ticker="NVDA", date=date(2026, 6, 21), stance="bullish",
+                  note="reclaim 175 support", quote="支撑175", source_url="u1",
+                  levels=["175"], support=["175"], resistance=[]),
+        StockNote(ticker="NVDA", date=date(2026, 6, 23), stance="bearish",
+                  note="resistance at 180", quote="压力180", source_url="u2",
+                  levels=["180"], support=[], resistance=["180"]),
+    ]
+    fig = dashboard._price_chart("NVDA", notes)
+    assert isinstance(fig, go.Figure)
+    kinds = [type(t).__name__ for t in fig.data]
+    assert "Candlestick" in kinds
+    assert kinds.count("Scatter") >= 2  # two level lines + stance markers
+    assert any(a.text for a in fig.layout.annotations)  # price value labels
+
+
+def test_price_chart_range_renders_band(monkeypatch):
+    """A spoken range (e.g. '170-178') renders as one shaded band, not two lines."""
+    import pandas as pd
+    import plotly.graph_objects as go
+    from datetime import date
+
+    from distillation_kol.analytics import StockNote, dashboard
+
+    ohlc = pd.DataFrame({
+        "Date": pd.to_datetime(["2026-06-20", "2026-06-21", "2026-06-22"]),
+        "Open": [170, 172, 174], "High": [180, 182, 184],
+        "Low": [166, 168, 170], "Close": [175, 177, 179],
+    })
+    monkeypatch.setattr(dashboard, "_cached_prices", lambda sym, s, e: ohlc)
+    notes = [StockNote(ticker="NVDA", date=date(2026, 6, 21), stance="bullish",
+                       note="支撑区间 170到178", quote="支撑170-178", source_url="u1",
+                       levels=["170-178"], support=["170-178"], resistance=[])]
+    fig = dashboard._price_chart("NVDA", notes)
+    assert isinstance(fig, go.Figure)
+    fills = [getattr(t, "fill", None) for t in fig.data]
+    assert "toself" in fills  # the range became a filled band
+    # the band's label shows the full range, not a single endpoint
+    assert any(a.text and "–" in a.text for a in fig.layout.annotations)
+
+
+def test_price_chart_empty_returns_none(monkeypatch):
+    """An empty price frame degrades to None so the dashboard shows the sentiment view."""
+    import pandas as pd
+    from datetime import date
+
+    from distillation_kol.analytics import StockNote, dashboard
+
+    monkeypatch.setattr(dashboard, "_cached_prices",
+                        lambda sym, s, e: pd.DataFrame(columns=["Date", "Close"]))
+    notes = [StockNote(ticker="NVDA", date=date(2026, 6, 21), stance="bullish",
+                       note="x", quote="", source_url="", levels=[], support=[], resistance=[])]
+    assert dashboard._price_chart("NVDA", notes) is None
