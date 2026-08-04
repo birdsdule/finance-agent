@@ -9,14 +9,18 @@ from __future__ import annotations
 import json
 import logging
 
+from pydantic import ValidationError
+
 from .. import config
-from ..models import BeliefUnit, RawItem
-from .prompts import EXTRACT_SYSTEM, ExtractionResult, build_user_prompt
+from ..models import BeliefUnit, RawItem, Stance
+from .prompts import ExtractedBelief, EXTRACT_SYSTEM, build_user_prompt
 
 log = logging.getLogger(__name__)
 
 CHUNK_CHARS = 8000
 CHUNK_OVERLAP = 400
+
+_VALID_STANCES = {s.value for s in Stance}
 
 
 def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -31,16 +35,51 @@ def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP)
     return chunks
 
 
-def _parse(raw: str) -> ExtractionResult | None:
+def _coerce_belief(raw: object) -> ExtractedBelief | None:
+    """Validate one belief dict, salvaging common LLM slips before giving up."""
     try:
-        return ExtractionResult.model_validate_json(raw)
-    except Exception:  # noqa: BLE001 - tolerate stray wrapping
-        try:
-            data = json.loads(raw)
-            return ExtractionResult.model_validate(data)
-        except Exception as e:  # noqa: BLE001
-            log.warning("could not parse extraction JSON: %s", e)
-            return None
+        return ExtractedBelief.model_validate(raw)
+    except ValidationError:
+        pass
+    if not isinstance(raw, dict):
+        return None
+    fixed = dict(raw)
+    # Common slip: the model puts a `type` value (e.g. 'watchlist') into `stance`.
+    # Rather than dropping the belief, fall back to the neutral 'na' stance.
+    if fixed.get("stance") not in _VALID_STANCES:
+        fixed["stance"] = Stance.NA.value
+    try:
+        return ExtractedBelief.model_validate(fixed)
+    except ValidationError as e:
+        log.warning("dropping unparseable belief: %s", e)
+        return None
+
+
+def _parse(raw: str) -> list[ExtractedBelief]:
+    """Parse the model's JSON into beliefs, tolerating individual bad entries.
+
+    One malformed belief (e.g. an invalid enum value) must not discard the whole
+    chunk's output, so we validate belief-by-belief instead of all-or-nothing.
+    """
+    try:
+        data = json.loads(raw)
+    except Exception as e:  # noqa: BLE001 - tolerate stray wrapping / non-JSON
+        log.warning("could not parse extraction JSON: %s", e)
+        return []
+    if isinstance(data, dict):
+        items = data.get("beliefs", [])
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+    if not isinstance(items, list):
+        return []
+    out: list[ExtractedBelief] = []
+    for it in items:
+        belief = _coerce_belief(it)
+        if belief is not None:
+            out.append(belief)
+    return out
 
 
 def extract_beliefs(item: RawItem, call=None) -> list[BeliefUnit]:
@@ -52,10 +91,7 @@ def extract_beliefs(item: RawItem, call=None) -> list[BeliefUnit]:
     out: list[BeliefUnit] = []
     for chunk in chunk_text(item.text):
         raw = call(EXTRACT_SYSTEM, build_user_prompt(item, chunk), model=config.EXTRACT_MODEL)
-        result = _parse(raw)
-        if not result:
-            continue
-        for b in result.beliefs:
+        for b in _parse(raw):
             out.append(
                 BeliefUnit(
                     kol_id=item.kol_id,

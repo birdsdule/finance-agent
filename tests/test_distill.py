@@ -40,3 +40,39 @@ def test_extract_beliefs_maps_fields_and_date():
     assert b.effective_date.isoformat() == "2026-03-12"  # from item, not the model
     assert b.source_item_id == 7
     assert "JSON" in seen["user"]  # json instruction included
+
+
+def _item() -> RawItem:
+    return RawItem(
+        kol_id="yt_blogger", source=Source.YOUTUBE, url="https://youtube.com/watch?v=abc",
+        published_at=datetime(2026, 3, 12, tzinfo=timezone.utc), text="t", id=1,
+    )
+
+
+def test_extract_beliefs_salvages_bad_stance_instead_of_dropping_chunk():
+    # The model sometimes puts a `type` value ('watchlist') into `stance`. That one
+    # belief must be repaired (stance -> na), and the good beliefs must survive.
+    payload = json.dumps({"beliefs": [
+        {"type": "position", "subject": "MU", "statement": "long MU", "stance": "bullish", "quote": "q1"},
+        {"type": "watchlist", "subject": "AVGO", "statement": "watching AVGO",
+         "stance": "watchlist", "quote": "q2"},
+    ]})
+    beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: payload)
+    assert len(beliefs) == 2  # neither is dropped
+    avgo = next(b for b in beliefs if b.subject == "AVGO")
+    assert avgo.stance.value == "na"  # invalid stance coerced
+
+
+def test_extract_beliefs_skips_only_the_unfixable_belief():
+    # A belief missing required fields is skipped; siblings still come through.
+    payload = json.dumps({"beliefs": [
+        {"type": "position", "subject": "TSLA", "statement": "long TSLA", "stance": "bullish", "quote": "q"},
+        {"type": "not_a_real_type", "subject": "X"},  # unfixable -> dropped
+    ]})
+    beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: payload)
+    assert [b.subject for b in beliefs] == ["TSLA"]
+
+
+def test_extract_beliefs_tolerates_non_json():
+    beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: "sorry, no JSON here")
+    assert beliefs == []
