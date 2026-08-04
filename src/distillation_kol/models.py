@@ -86,3 +86,12 @@ class KOLProfile(BaseModel):
     version: int = 1
     summary_md: str = ""
     updated_at: datetime | None = None
+
+
+class KOLPlaybook(BaseModel):
+    """KOL 的行业调研方法论：从 framework/philosophy/risk 信念蒸馏出的可复用 playbook。"""
+
+    kol_id: str
+    version: int = 1
+    playbook_md: str = ""
+    updated_at: datetime | None = None

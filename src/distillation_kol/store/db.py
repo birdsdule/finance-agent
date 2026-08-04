@@ -15,6 +15,7 @@ from ..models import (
     BeliefStatus,
     BeliefType,
     BeliefUnit,
+    KOLPlaybook,
     KOLProfile,
     RawItem,
     Source,
@@ -60,6 +61,14 @@ CREATE TABLE IF NOT EXISTS profiles (
     version    INTEGER NOT NULL,
     summary_md TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    PRIMARY KEY(kol_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS playbooks (
+    kol_id      TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    playbook_md TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
     PRIMARY KEY(kol_id, version)
 );
 
@@ -267,6 +276,35 @@ class Store:
             kol_id=row["kol_id"],
             version=row["version"],
             summary_md=row["summary_md"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    # ---------- playbooks (research methodology) ----------
+    def save_playbook(self, playbook: KOLPlaybook) -> KOLPlaybook:
+        row = self.conn.execute(
+            "SELECT MAX(version) AS v FROM playbooks WHERE kol_id=?", (playbook.kol_id,)
+        ).fetchone()
+        version = (row["v"] or 0) + 1
+        updated = _now()
+        self.conn.execute(
+            "INSERT INTO playbooks(kol_id, version, playbook_md, updated_at) VALUES (?,?,?,?)",
+            (playbook.kol_id, version, playbook.playbook_md, updated),
+        )
+        self.conn.commit()
+        playbook.version = version
+        playbook.updated_at = datetime.fromisoformat(updated)
+        return playbook
+
+    def latest_playbook(self, kol_id: str) -> KOLPlaybook | None:
+        row = self.conn.execute(
+            "SELECT * FROM playbooks WHERE kol_id=? ORDER BY version DESC LIMIT 1", (kol_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return KOLPlaybook(
+            kol_id=row["kol_id"],
+            version=row["version"],
+            playbook_md=row["playbook_md"],
             updated_at=datetime.fromisoformat(row["updated_at"]),
         )
 
