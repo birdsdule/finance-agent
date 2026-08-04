@@ -23,17 +23,23 @@ def get_client():
 
     p = (config.LLM_PROVIDER or "maestro").lower()
     if p in ("maestro", "openai"):
-        return OpenAI(base_url=config.MAESTRO_BASE_URL, api_key=config.MAESTRO_API_KEY)
+        return OpenAI(base_url=config.MAESTRO_BASE_URL, api_key=config.MAESTRO_API_KEY,
+                      timeout=config.LLM_TIMEOUT, max_retries=0)
     if p == "azure":
         return AzureOpenAI(
             azure_endpoint=config.AZURE_OPENAI_ENDPOINT,
             api_key=config.AZURE_OPENAI_API_KEY,
             api_version=config.AZURE_OPENAI_API_VERSION,
+            timeout=config.LLM_TIMEOUT,
+            max_retries=0,
         )
     raise ValueError(f"unknown LLM provider: {config.LLM_PROVIDER}")
 
 
-def _retry(fn, *args, attempts: int = 4, **kwargs):
+def _retry(fn, *args, attempts: int = 5, **kwargs):
+    """Own the retry loop (client is created with max_retries=0) so a flaky gateway
+    can't stack SDK retries × ours into a multi-minute stall. The Maestro gateway
+    intermittently 500s with 'Response too long' regardless of size, so we retry."""
     import openai
 
     last = None
@@ -45,7 +51,7 @@ def _retry(fn, *args, attempts: int = 4, **kwargs):
             last = e
             if i + 1 >= attempts:
                 raise
-            time.sleep(min(2 ** i, 15))
+            time.sleep(min(2 ** i, 8))
     raise last  # pragma: no cover
 
 
