@@ -346,7 +346,7 @@ def _run_locked(
             progress=progress,
         )
         if browser_error is not None:
-            if selected:
+            if selected and not dry_run:
                 _advance_baseline(store, entries, first_state=first_state)
             outcome, status, retryable = browser_error
             return _finish(
@@ -1125,7 +1125,7 @@ def _start_or_defer_import(
             return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
 
     paths = [path for _, path in pending]
-    _increment_import_attempts(store, pending)
+    attempt_reservations = _reserve_import_attempts(store, pending)
     try:
         job = start_import_job(settings.kol_id, paths, db_path=db_path)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
@@ -1135,6 +1135,13 @@ def _start_or_defer_import(
                 "Import center returned a job for a different KOL or database."
             )
         matched, unmatched = _partition_pending_for_job(pending, job)
+        if unmatched:
+            _rollback_import_attempt_reservations(
+                store,
+                unmatched,
+                attempt_reservations,
+            )
+        pending = matched
         if not matched:
             return RunOutcome.DEFERRED, RunStatus.DEFERRED
         progress.import_job_id = job["id"]
@@ -1286,9 +1293,34 @@ def _mark_import_running(
     store.update(mutation)
 
 
-def _increment_import_attempts(
+def _reserve_import_attempts(
     store: StateStore,
     pending: list[tuple[str, str]],
+) -> dict[str, int]:
+    video_ids = {video_id for video_id, _ in pending}
+    previous_attempts: dict[str, int] = {}
+
+    def mutation(state: AutomationState) -> AutomationState:
+        videos = dict(state.videos)
+        now = _utc_now().isoformat()
+        for video_id in video_ids:
+            record = state.videos[video_id]
+            previous_attempts[video_id] = record.import_attempts
+            videos[video_id] = replace(
+                record,
+                import_attempts=record.import_attempts + 1,
+                updated_at=now,
+            )
+        return replace(state, videos=videos)
+
+    store.update(mutation)
+    return previous_attempts
+
+
+def _rollback_import_attempt_reservations(
+    store: StateStore,
+    pending: list[tuple[str, str]],
+    previous_attempts: dict[str, int],
 ) -> None:
     video_ids = {video_id for video_id, _ in pending}
 
@@ -1297,9 +1329,11 @@ def _increment_import_attempts(
         now = _utc_now().isoformat()
         for video_id in video_ids:
             record = state.videos[video_id]
+            previous = previous_attempts[video_id]
+            import_attempts = max(previous, record.import_attempts - 1)
             videos[video_id] = replace(
                 record,
-                import_attempts=record.import_attempts + 1,
+                import_attempts=import_attempts,
                 updated_at=now,
             )
         return replace(state, videos=videos)

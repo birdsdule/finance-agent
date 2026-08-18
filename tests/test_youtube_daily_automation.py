@@ -317,6 +317,26 @@ def test_first_dry_run_discovers_newest_without_state_mutation(monkeypatch, tmp_
     assert load_run_record(result.run_id, settings).outcome == RunOutcome.DRY_RUN
 
 
+def test_dry_run_browser_close_failure_does_not_create_state(monkeypatch, tmp_path):
+    settings = _settings(tmp_path)
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0], VIDEO_IDS[1]),
+    )
+    downloader.exit_error = RuntimeError("browser context close failed")
+
+    result = _run(settings, imports, dry_run=True)
+
+    assert result.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert result.selected_video_ids == (VIDEO_IDS[0],)
+    assert "browser context close failed" in result.errors
+    assert not settings.state_path.exists()
+    assert StateStore(settings).load().revision == 0
+    assert not settings.state_path.exists()
+    assert load_run_record(result.run_id, settings).errors == result.errors
+
+
 def test_first_real_run_downloads_only_newest_and_starts_import(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     downloader, imports, _ = _install_fakes(
@@ -673,6 +693,89 @@ def test_unrelated_active_import_defers_downloaded_files(monkeypatch, tmp_path):
     record = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert record.final_status == VideoStatus.DOWNLOADED
     assert record.import_job_id is None
+
+
+def test_import_start_race_rolls_back_unmatched_attempt_reservations(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path, import_retry_limit=1)
+    first_path = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    second_path = tmp_path / f"{VIDEO_IDS[1]}.mp4"
+    unrelated_path = tmp_path / "unrelated.mp4"
+    for path in (first_path, second_path, unrelated_path):
+        path.write_bytes(path.stem.encode())
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[1],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=first_path,
+                final_status=VideoStatus.DOWNLOADED,
+            ),
+            VIDEO_IDS[1]: _record(
+                VIDEO_IDS[1],
+                path=second_path,
+                final_status=VideoStatus.DOWNLOADED,
+            ),
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    unrelated_job = imports.job(
+        "unrelated-job",
+        [unrelated_path],
+        status="running",
+    )
+
+    def return_racing_active_job(kol_id, paths, db_path=None):
+        imports.start_calls.append(tuple(paths))
+        StateStore(settings).update(
+            lambda state: replace(
+                state,
+                videos={
+                    **state.videos,
+                    VIDEO_IDS[0]: replace(
+                        state.videos[VIDEO_IDS[0]],
+                        title="Concurrent state update",
+                    ),
+                },
+            )
+        )
+        imports.active_value = unrelated_job
+        return unrelated_job
+
+    monkeypatch.setattr(daily, "start_import_job", return_racing_active_job)
+
+    deferred = _run(settings, imports)
+
+    deferred_state = StateStore(settings).load()
+    assert deferred.outcome == RunOutcome.DEFERRED
+    assert {record.import_attempts for record in deferred_state.videos.values()} == {0}
+    assert all(
+        record.final_status == VideoStatus.DOWNLOADED
+        for record in deferred_state.videos.values()
+    )
+    assert all(record.import_job_id is None for record in deferred_state.videos.values())
+    assert deferred_state.videos[VIDEO_IDS[0]].title == "Concurrent state update"
+
+    unrelated_job["status"] = "completed"
+    unrelated_job["files"][0]["status"] = "imported"
+    unrelated_job["finished_at"] = "2026-08-18T01:00:00+00:00"
+    imports.active_value = None
+    monkeypatch.setattr(daily, "start_import_job", imports.start_import_job)
+
+    started = _run(settings, imports)
+
+    started_state = StateStore(settings).load()
+    assert started.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert len(imports.start_calls) == 2
+    assert set(imports.start_calls[-1]) == {
+        str(first_path.resolve()),
+        str(second_path.resolve()),
+    }
+    assert {record.import_attempts for record in started_state.videos.values()} == {1}
+    assert {record.import_job_id for record in started_state.videos.values()} == {"job-2"}
 
 
 def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
