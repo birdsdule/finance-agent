@@ -136,8 +136,9 @@ def generate_scheduled_task_xml(
     _text_element(action, "Arguments", _task_action_arguments(db_path))
     _text_element(action, "WorkingDirectory", working_path)
 
-    body = ElementTree.tostring(task, encoding="unicode", short_empty_elements=False)
-    return f'<?xml version="1.0" encoding="utf-8"?>\n{body}'
+    # Register-ScheduledTask receives a .NET string, not encoded bytes. An encoding
+    # declaration makes Task Scheduler try to switch encodings and reject the XML.
+    return ElementTree.tostring(task, encoding="unicode", short_empty_elements=False)
 
 
 def install_scheduled_task(

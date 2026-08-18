@@ -300,7 +300,8 @@ def test_install_failure_reports_safe_output(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
 
     def runner(args, **kwargs):
-        assert kwargs["input"].startswith('<?xml version="1.0"')
+        assert kwargs["input"].startswith("<Task ")
+        assert "encoding=" not in kwargs["input"]
         return _completed(
             returncode=5,
             stdout="registration denied\x00",
