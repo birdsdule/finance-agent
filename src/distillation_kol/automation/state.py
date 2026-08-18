@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .. import config
 from ..file_lock import advisory_file_lock
-from . import RunOutcome, VideoStatus
+from . import RunOutcome, RunStatus, VideoStatus
 
 STATE_VERSION = 1
 RUN_RECORD_VERSION = 1
@@ -53,6 +53,7 @@ class VideoRecord:
     completed_at: str | None = None
     retryable: bool = False
     updated_at: str | None = None
+    processing_run_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class VideoRecord:
             "completed_at": self.completed_at,
             "retryable": self.retryable,
             "updated_at": self.updated_at,
+            "processing_run_id": self.processing_run_id,
         }
 
     @classmethod
@@ -91,6 +93,7 @@ class VideoRecord:
             completed_at=_optional_string(payload, "completed_at"),
             retryable=_boolean(payload, "retryable", default=False),
             updated_at=_optional_string(payload, "updated_at"),
+            processing_run_id=_optional_string(payload, "processing_run_id"),
         )
 
 
@@ -156,6 +159,11 @@ class RunRecord:
     completed_at: str | None = None
     discovered_video_ids: tuple[str, ...] = ()
     selected_video_ids: tuple[str, ...] = ()
+    downloaded_video_ids: tuple[str, ...] = ()
+    import_job_id: str | None = None
+    errors: tuple[str, ...] = ()
+    retryable: bool = False
+    status: RunStatus = RunStatus.SUCCESS
     error: str | None = None
     version: int = RUN_RECORD_VERSION
 
@@ -165,10 +173,16 @@ class RunRecord:
             "run_id": self.run_id,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
+            "finished_at": self.completed_at,
             "outcome": self.outcome.value,
             "playlist_url": self.playlist_url,
             "discovered_video_ids": list(self.discovered_video_ids),
             "selected_video_ids": list(self.selected_video_ids),
+            "downloaded_video_ids": list(self.downloaded_video_ids),
+            "import_job_id": self.import_job_id,
+            "errors": list(self.errors),
+            "retryable": self.retryable,
+            "status": self.status.value,
             "error": self.error,
         }
 
@@ -182,15 +196,31 @@ class RunRecord:
             outcome = RunOutcome(_string(payload, "outcome"))
         except ValueError as exc:
             raise ValueError("automation run record outcome is invalid") from exc
+        try:
+            status = RunStatus(payload.get("status", RunStatus.SUCCESS.value))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("automation run record status is invalid") from exc
         return cls(
             version=version,
             run_id=_string(payload, "run_id"),
             started_at=_string(payload, "started_at"),
-            completed_at=_optional_string(payload, "completed_at"),
+            completed_at=_optional_string_value(
+                payload.get("completed_at", payload.get("finished_at")),
+                "completed_at",
+            ),
             outcome=outcome,
             playlist_url=_string(payload, "playlist_url"),
             discovered_video_ids=_string_tuple(payload, "discovered_video_ids"),
             selected_video_ids=_string_tuple(payload, "selected_video_ids"),
+            downloaded_video_ids=_string_tuple(
+                payload,
+                "downloaded_video_ids",
+                default=(),
+            ),
+            import_job_id=_optional_string(payload, "import_job_id"),
+            errors=_string_tuple(payload, "errors", default=()),
+            retryable=_boolean(payload, "retryable", default=False),
+            status=status,
             error=_optional_string(payload, "error"),
         )
 
@@ -444,7 +474,10 @@ def _string(data: dict[str, Any], key: str) -> str:
 
 
 def _optional_string(data: dict[str, Any], key: str) -> str | None:
-    value = data.get(key)
+    return _optional_string_value(data.get(key), key)
+
+
+def _optional_string_value(value: object, key: str) -> str | None:
     if value is not None and not isinstance(value, str):
         raise ValueError(f"{key} must be a string or null")
     return value
@@ -476,8 +509,13 @@ def _video_status(data: dict[str, Any], key: str) -> VideoStatus:
         raise ValueError(f"{key} is not a recognized video status") from exc
 
 
-def _string_tuple(data: dict[str, Any], key: str) -> tuple[str, ...]:
-    value = data.get(key)
+def _string_tuple(
+    data: dict[str, Any],
+    key: str,
+    *,
+    default: tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
+    value = data.get(key, list(default) if default is not None else None)
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"{key} must be an array of strings")
     return tuple(value)

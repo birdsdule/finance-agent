@@ -8,10 +8,23 @@ from enum import StrEnum
 
 class RunOutcome(StrEnum):
     NO_NEW_VIDEO = "no_new_video"
+    DRY_RUN = "dry_run"
+    IMPORT_RUNNING = "import_running"
+    DEFERRED = "deferred"
     COMPLETED = "completed"
+    DOWNLOADED_IMPORT_STARTED = "downloaded_import_started"
     COMPLETED_WITH_ERRORS = "completed_with_errors"
+    RETRYABLE_FAILURE = "retryable_failure"
     RETRYABLE_ERROR = "retryable_error"
     CONFIGURATION_ERROR = "configuration_error"
+    ALREADY_RUNNING = "already_running"
+
+
+class RunStatus(StrEnum):
+    SUCCESS = "success"
+    DEFERRED = "deferred"
+    FAILURE = "failure"
+    ALREADY_RUNNING = "already_running"
 
 
 class VideoStatus(StrEnum):
@@ -53,6 +66,7 @@ from .downloader import (  # noqa: E402
     ExtensionInstallation,
     download_video,
 )
+from .youtube_daily import RunResult, run_youtube_daily  # noqa: E402
 
 __all__ = [
     "AutomationState",
@@ -67,11 +81,14 @@ __all__ = [
     "PlaylistVideo",
     "PlaylistStateMismatchError",
     "RunOutcome",
+    "RunStatus",
     "RunRecord",
     "RunRecordAlreadyExistsError",
+    "RunResult",
     "StateRevisionConflictError",
     "StateStore",
     "VideoRecord",
     "VideoStatus",
     "download_video",
+    "run_youtube_daily",
 ]
