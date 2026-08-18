@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import date
 
 from . import config
@@ -11,6 +12,19 @@ from .ingest.base import build_source
 from .store import Store
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class DistillItemError:
+    item_id: int | None
+    url: str
+    message: str
+
+
+@dataclass(frozen=True)
+class DistillReport:
+    inserted: int = 0
+    errors: tuple[DistillItemError, ...] = ()
 
 
 def ingest(kol_id: str, limit: int = 20, full: bool = False,
@@ -50,21 +64,26 @@ def ingest_days(kol_id: str, limit: int = 20, full: bool = False,
     return days
 
 
-def distill(kol_id: str) -> int:
-    """Extract beliefs from undistilled raw items, then reconcile them into the store.
-
-    Returns the number of beliefs inserted (after dedup/supersede).
-    """
+def distill_report(kol_id: str) -> DistillReport:
+    """Distill pending items and report extraction failures without stopping the batch."""
     from .distill.extractor import extract_beliefs
     from .update import reconcile
 
     inserted = 0
+    errors: list[DistillItemError] = []
     with Store(config.DB_PATH) as st:
         for item in st.pending_raw_items(kol_id):
             try:
                 beliefs = extract_beliefs(item)
             except Exception as e:  # noqa: BLE001 - one bad item shouldn't kill the batch
                 log.warning("extract failed for %s: %s", item.url, e)
+                errors.append(
+                    DistillItemError(
+                        item_id=item.id,
+                        url=item.url,
+                        message=str(e),
+                    )
+                )
                 continue
             stats = reconcile(st, kol_id, beliefs)
             if item.id is not None:
@@ -74,7 +93,12 @@ def distill(kol_id: str) -> int:
                 "distilled %s: +%d new, %d superseded, %d dup",
                 item.url, stats.inserted, stats.superseded, stats.skipped,
             )
-    return inserted
+    return DistillReport(inserted=inserted, errors=tuple(errors))
+
+
+def distill(kol_id: str) -> int:
+    """Extract and reconcile pending items, returning the inserted belief count."""
+    return distill_report(kol_id).inserted
 
 
 def refresh_profile(kol_id: str):

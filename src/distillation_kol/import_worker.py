@@ -12,7 +12,7 @@ from typing import Any
 from . import config
 from .briefing import build_briefing
 from .import_center import load_job, save_job
-from .pipeline import distill, ingest_days
+from .pipeline import distill_report, ingest_days
 from .report import write_consult
 
 
@@ -69,7 +69,11 @@ def run_import_job(job_id: str) -> dict[str, Any]:
             job["stage"] = "distill"
             save_job(job)
             try:
-                job["beliefs_added"] = distill(job["kol_id"])
+                report = distill_report(job["kol_id"])
+                job["beliefs_added"] = report.inserted
+                for error in report.errors:
+                    identity = error.url or f"raw item {error.item_id}"
+                    job["errors"].append(f"观点蒸馏失败（{identity}）: {error.message}")
             except Exception as exc:  # noqa: BLE001 - preserve imported transcripts
                 job["errors"].append(f"观点蒸馏失败: {exc}")
             save_job(job)

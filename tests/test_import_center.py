@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from distillation_kol import config, import_center, import_worker
-from distillation_kol.models import RawItem, Source
+from distillation_kol.models import BeliefType, BeliefUnit, RawItem, Source, Stance
+from distillation_kol.pipeline import DistillReport
 from distillation_kol.store import Store
 
 
@@ -182,7 +183,11 @@ def test_worker_continues_after_one_file_failure(monkeypatch, tmp_path):
         return [date(2026, 8, 10)]
 
     monkeypatch.setattr(import_worker, "ingest_days", fake_ingest)
-    monkeypatch.setattr(import_worker, "distill", lambda kol_id: 7)
+    monkeypatch.setattr(
+        import_worker,
+        "distill_report",
+        lambda kol_id: DistillReport(inserted=7),
+    )
     monkeypatch.setattr(
         import_worker,
         "_save_briefing",
@@ -243,9 +248,9 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
 
     def fake_distill(kol_id):
         distill_calls.append(kol_id)
-        return 4
+        return DistillReport(inserted=4)
 
-    monkeypatch.setattr(import_worker, "distill", fake_distill)
+    monkeypatch.setattr(import_worker, "distill_report", fake_distill)
 
     def fake_briefing(kol_id, day):
         if day == date(2026, 8, 11):
@@ -263,3 +268,99 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
     assert [item["status"] for item in result["files"]] == ["imported"] * 3
     assert [item["status"] for item in result["briefings"]] == ["completed", "failed"]
     assert "2026-08-11 日报生成失败: LLM unavailable" in result["errors"]
+
+
+def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "dkol.db")
+    selected = tmp_path / "selected.txt"
+    selected.write_text("selected", encoding="utf-8")
+    import_center.save_job(
+        {
+            "id": "job-distill-error",
+            "kol_id": "yt_blogger",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [
+                {
+                    "path": str(selected),
+                    "name": selected.name,
+                    "status": "pending",
+                    "date": None,
+                    "error": None,
+                }
+            ],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    with Store(config.DB_PATH) as store:
+        failed_id = store.add_raw_item(
+            RawItem(
+                kol_id="yt_blogger",
+                source=Source.YOUTUBE,
+                url="manual://yt_blogger/failed.txt",
+                published_at=datetime(2026, 8, 18, tzinfo=timezone.utc),
+                text="failed extraction",
+            )
+        )
+        successful_id = store.add_raw_item(
+            RawItem(
+                kol_id="yt_blogger",
+                source=Source.YOUTUBE,
+                url="manual://yt_blogger/success.txt",
+                published_at=datetime(2026, 8, 18, tzinfo=timezone.utc),
+                text="successful extraction",
+            )
+        )
+
+    monkeypatch.setattr(
+        import_worker,
+        "ingest_days",
+        lambda kol_id, files: [date(2026, 8, 18)],
+    )
+    from distillation_kol.distill import extractor
+
+    def fake_extract(item):
+        if item.id == failed_id:
+            raise RuntimeError("malformed model response")
+        return [
+            BeliefUnit(
+                kol_id=item.kol_id,
+                type=BeliefType.POSITION,
+                subject="NVDA",
+                statement="I remain bullish on NVDA",
+                stance=Stance.BULLISH,
+                quote="看多 NVDA",
+                effective_date=item.published_at.date(),
+                source_item_id=item.id,
+                source_url=item.url,
+            )
+        ]
+
+    monkeypatch.setattr(extractor, "extract_beliefs", fake_extract)
+    monkeypatch.setattr(
+        import_worker,
+        "_save_briefing",
+        lambda kol_id, day: tmp_path / f"{day.isoformat()}.md",
+    )
+
+    result = import_worker.run_import_job("job-distill-error")
+
+    assert result["status"] == "completed_with_errors"
+    assert result["beliefs_added"] == 1
+    assert any(
+        "manual://yt_blogger/failed.txt" in error
+        and "malformed model response" in error
+        for error in result["errors"]
+    )
+    with Store(config.DB_PATH) as store:
+        assert [item.id for item in store.pending_raw_items("yt_blogger")] == [failed_id]
+        assert len(store.active_beliefs("yt_blogger")) == 1
+        assert successful_id not in {
+            item.id for item in store.pending_raw_items("yt_blogger")
+        }

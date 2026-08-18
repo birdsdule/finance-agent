@@ -1,8 +1,17 @@
 import json
 from datetime import datetime, timezone
 
+from distillation_kol import config, pipeline
+from distillation_kol.distill import extractor
 from distillation_kol.distill.extractor import chunk_text, extract_beliefs
-from distillation_kol.models import RawItem, Source
+from distillation_kol.models import (
+    BeliefType,
+    BeliefUnit,
+    RawItem,
+    Source,
+    Stance,
+)
+from distillation_kol.store import Store
 
 
 def test_chunk_text_splits_with_overlap():
@@ -76,3 +85,31 @@ def test_extract_beliefs_skips_only_the_unfixable_belief():
 def test_extract_beliefs_tolerates_non_json():
     beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: "sorry, no JSON here")
     assert beliefs == []
+
+
+def test_pipeline_distill_keeps_integer_return(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "dkol.db")
+    with Store(config.DB_PATH) as store:
+        store.add_raw_item(_item())
+
+    def fake_extract(item):
+        return [
+            BeliefUnit(
+                kol_id=item.kol_id,
+                type=BeliefType.POSITION,
+                subject="NVDA",
+                statement="I remain bullish on NVDA",
+                stance=Stance.BULLISH,
+                quote="看多 NVDA",
+                effective_date=item.published_at.date(),
+                source_item_id=item.id,
+                source_url=item.url,
+            )
+        ]
+
+    monkeypatch.setattr(extractor, "extract_beliefs", fake_extract)
+
+    inserted = pipeline.distill("yt_blogger")
+
+    assert type(inserted) is int
+    assert inserted == 1

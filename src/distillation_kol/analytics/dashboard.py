@@ -496,10 +496,6 @@ def _render_import_tab(kol_id: str) -> None:
     fresh = [item for item in candidates if not item.imported]
     imported = [item for item in candidates if item.imported]
     st.markdown(f"**发现 {len(fresh)} 个新视频** · 已导入 {len(imported)} 个")
-    if not fresh:
-        st.success("目录中没有待导入的视频。")
-        return
-
     preview = pd.DataFrame([
         {
             "文件": item.name,
@@ -507,10 +503,16 @@ def _render_import_tab(kol_id: str) -> None:
             "修改时间": pd.Timestamp(item.modified_at).tz_convert("Asia/Shanghai").strftime(
                 "%Y-%m-%d %H:%M"
             ),
+            "导入状态": "已导入" if item.imported else "待导入",
         }
-        for item in fresh
+        for item in candidates
     ])
-    st.dataframe(preview, width="stretch", hide_index=True)
+    if not preview.empty:
+        st.dataframe(preview, width="stretch", hide_index=True)
+    if not fresh:
+        st.success("目录中没有待导入的视频。")
+        return
+
     by_path = {item.path: item.name for item in fresh}
     selected = st.multiselect(
         "选择要导入的视频",

@@ -62,6 +62,44 @@ def test_dashboard_renders_tabs(tmp_path, monkeypatch):
     assert "观点面板" in body  # hero header rendered
 
 
+def test_import_tab_lists_new_and_imported_files_but_selects_only_new(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed_db(db)
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+    import_dir = config.IMPORT_DIR
+    new_file = import_dir / "new.txt"
+    imported_file = import_dir / "already.mp4"
+    new_file.write_text("new transcript", encoding="utf-8")
+    imported_file.write_bytes(b"already imported")
+    with Store(db) as store:
+        store.add_raw_item(
+            RawItem(
+                kol_id="yt_blogger",
+                source=Source.YOUTUBE,
+                url="manual://yt_blogger/already.mp4",
+                published_at=datetime(2026, 8, 17, tzinfo=timezone.utc),
+                text="already imported",
+            )
+        )
+
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    candidates = next(
+        table.value for table in at.dataframe if "导入状态" in table.value.columns
+    )
+    assert dict(zip(candidates["文件"], candidates["导入状态"])) == {
+        "new.txt": "待导入",
+        "already.mp4": "已导入",
+    }
+    selector = next(
+        item for item in at.multiselect if item.label == "选择要导入的视频"
+    )
+    assert selector.options == ["new.txt"]
+    assert selector.value == [str(new_file.resolve())]
+
+
 def test_briefing_requires_explicit_generation_and_shows_failure(tmp_path, monkeypatch):
     db = tmp_path / "t.db"
     _seed_db(db)
