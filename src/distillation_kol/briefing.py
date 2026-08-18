@@ -23,9 +23,6 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 
-_LEGACY_CACHE_BINDING_FILE = ".legacy-cache-binding.json"
-_LEGACY_CACHE_BINDING_LOCK_FILE = ".legacy-cache-binding.lock"
-
 BRIEF_SYSTEM = """\
 你是专业财经编辑，为投资者把 {name} 在 {day} 这期视频浓缩成一份简报。忠实原意、\
 不编造、不加入视频里没有的信息。用中文，Markdown 结构：
@@ -54,12 +51,18 @@ class BriefingResult:
     cached: bool = False  # True when returned from the persistent cache (no LLM call)
 
 
-def _legacy_cache_binding_path() -> Path:
-    return Path(config.BRIEF_CACHE_DIR) / _LEGACY_CACHE_BINDING_FILE
+def _legacy_cache_path(kol_id: str, day: date) -> Path:
+    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}.md"
 
 
-def _legacy_cache_binding_lock_path() -> Path:
-    return Path(config.BRIEF_CACHE_DIR) / _LEGACY_CACHE_BINDING_LOCK_FILE
+def _legacy_cache_binding_path(kol_id: str, day: date) -> Path:
+    path = _legacy_cache_path(kol_id, day)
+    return path.with_suffix(f"{path.suffix}.binding.json")
+
+
+def _legacy_cache_binding_lock_path(kol_id: str, day: date) -> Path:
+    path = _legacy_cache_path(kol_id, day)
+    return path.with_suffix(f"{path.suffix}.binding.lock")
 
 
 def _read_legacy_cache_binding(path: Path) -> str | None:
@@ -111,8 +114,15 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
-def _legacy_cache_path(kol_id: str, day: date) -> Path:
-    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}.md"
+def _hashed_cache_path(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None = None,
+) -> Path:
+    return (
+        Path(config.BRIEF_CACHE_DIR)
+        / f"{kol_id}_{day.isoformat()}_{config.db_path_hash(db_path)}.md"
+    )
 
 
 def _cache_path(
@@ -121,9 +131,12 @@ def _cache_path(
     db_path: str | Path | None = None,
 ) -> Path:
     identity = config.db_path_identity(db_path)
-    binding_identity = _read_legacy_cache_binding(_legacy_cache_binding_path())
-    suffix = "" if identity == binding_identity else f"_{config.db_path_hash(db_path)}"
-    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}{suffix}.md"
+    binding_identity = _read_legacy_cache_binding(
+        _legacy_cache_binding_path(kol_id, day)
+    )
+    if identity == binding_identity:
+        return _legacy_cache_path(kol_id, day)
+    return _hashed_cache_path(kol_id, day, db_path)
 
 
 def _write_cached_briefing(
@@ -133,40 +146,32 @@ def _write_cached_briefing(
     text: str,
 ) -> Path:
     identity = config.db_path_identity(db_path)
-    binding_path = _legacy_cache_binding_path()
+    legacy_path = _legacy_cache_path(kol_id, day)
+    binding_path = _legacy_cache_binding_path(kol_id, day)
     binding_identity = _read_legacy_cache_binding(binding_path)
-    if binding_identity is not None:
-        path = (
-            _legacy_cache_path(kol_id, day)
-            if identity == binding_identity
-            else _cache_path(kol_id, day, db_path)
-        )
+    if binding_identity is not None and identity != binding_identity:
+        path = _hashed_cache_path(kol_id, day, db_path)
         _atomic_write_text(path, text)
         return path
 
-    legacy_path = _legacy_cache_path(kol_id, day)
     default_identity = config.db_path_identity(config.DB_PATH)
-    if identity != default_identity and not legacy_path.exists():
-        path = _cache_path(kol_id, day, db_path)
+    if binding_identity is None and identity != default_identity and not legacy_path.exists():
+        path = _hashed_cache_path(kol_id, day, db_path)
         _atomic_write_text(path, text)
         return path
 
     with advisory_file_lock(
-        _legacy_cache_binding_lock_path(),
+        _legacy_cache_binding_lock_path(kol_id, day),
         "等待日报缓存绑定锁超时",
     ):
         binding_identity = _read_legacy_cache_binding(binding_path)
-        if binding_identity is not None:
-            path = (
-                legacy_path
-                if identity == binding_identity
-                else _cache_path(kol_id, day, db_path)
-            )
+        if binding_identity is not None and identity != binding_identity:
+            path = _hashed_cache_path(kol_id, day, db_path)
             _atomic_write_text(path, text)
             return path
 
-        if identity != default_identity and not legacy_path.exists():
-            path = _cache_path(kol_id, day, db_path)
+        if binding_identity is None and identity != default_identity and not legacy_path.exists():
+            path = _hashed_cache_path(kol_id, day, db_path)
             _atomic_write_text(path, text)
             return path
 
@@ -229,9 +234,9 @@ def build_briefing(
     Read-through persistent cache: once generated, the raw text is stored under
     config.BRIEF_CACHE_DIR and reused only for the same normalized database path.
     Unbound legacy <kol>_<day>.md files are ignored until a generated write safely
-    binds them to a database. With no legacy file, the first default-database write
-    creates the legacy filename and binding. Pass force=True to regenerate (e.g. a
-    fresh import for that day, or the dashboard's 🔄 button).
+    creates that file's binding. With no legacy file, the first default-database
+    write creates the legacy filename and its per-file binding. Pass force=True to
+    regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
     `call` defaults to llm.call_text.
     """
     if call is None:

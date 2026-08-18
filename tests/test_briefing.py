@@ -46,6 +46,7 @@ def test_build_briefing_latest_day(tmp_path, monkeypatch):
 def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
     """Second call reads the on-disk cache and does NOT hit the LLM; force bypasses."""
     db = tmp_path / "t.db"
+    day = date(2026, 8, 3)
     _seed(db)
     monkeypatch.setattr(config, "DB_PATH", db)
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
@@ -58,24 +59,27 @@ def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
         calls["n"] += 1
         return f"## 概述\n生成第 {calls['n']} 次"
 
-    first = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3), call=counting_call)
+    first = briefing.build_briefing("yt_blogger", day=day, call=counting_call)
     assert first.cached is False and calls["n"] == 1
     assert (tmp_path / "briefings" / "yt_blogger_2026-08-03.md").exists()
     binding = json.loads(
-        (tmp_path / "briefings" / ".legacy-cache-binding.json").read_text(
-            encoding="utf-8"
-        )
+        briefing._legacy_cache_binding_path("yt_blogger", day).read_text(encoding="utf-8")
     )
     identity = config.db_path_identity(db)
     assert binding["database_identity"] == identity
     assert binding["database_identity_sha256"] == config.db_path_hash(db, length=64)
+    assert not (tmp_path / "briefings" / ".legacy-cache-binding.json").exists()
 
-    second = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3), call=counting_call)
+    second = briefing.build_briefing("yt_blogger", day=day, call=counting_call)
     assert second.cached is True and calls["n"] == 1     # no new LLM call
     assert second.text == first.text                      # served from cache
 
-    forced = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3),
-                                     call=counting_call, force=True)
+    forced = briefing.build_briefing(
+        "yt_blogger",
+        day=day,
+        call=counting_call,
+        force=True,
+    )
     assert forced.cached is False and calls["n"] == 2     # force regenerates
     assert "第 2 次" in forced.text
 
@@ -132,7 +136,7 @@ def test_briefing_cache_is_scoped_by_database(tmp_path, monkeypatch):
     ) == "briefing 2"
 
 
-def test_unbound_legacy_cache_is_not_adopted_after_default_db_changes(
+def test_regenerating_one_unbound_legacy_cache_does_not_bind_others(
     tmp_path,
     monkeypatch,
 ):
@@ -141,6 +145,7 @@ def test_unbound_legacy_cache_is_not_adopted_after_default_db_changes(
     db_b = tmp_path / "b.db"
     _seed(db_b)
     day = date(2026, 8, 3)
+    other_day = date(2026, 7, 1)
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", cache_dir)
     monkeypatch.setattr(config, "DB_PATH", db_a)
     monkeypatch.setattr(
@@ -151,16 +156,28 @@ def test_unbound_legacy_cache_is_not_adopted_after_default_db_changes(
         },
     )
     legacy_cache = cache_dir / "yt_blogger_2026-08-03.md"
+    other_legacy_cache = cache_dir / "yt_blogger_2026-07-01.md"
     legacy_cache.parent.mkdir(parents=True)
     legacy_cache.write_text("database A cached text", encoding="utf-8")
-
-    assert not (cache_dir / ".legacy-cache-binding.json").exists()
+    other_legacy_cache.write_text("unrelated cached text", encoding="utf-8")
+    obsolete_global_binding = cache_dir / ".legacy-cache-binding.json"
+    obsolete_global_binding.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "database_identity": config.db_path_identity(db_b),
+                "database_identity_sha256": config.db_path_hash(db_b, length=64),
+            }
+        ),
+        encoding="utf-8",
+    )
 
     monkeypatch.setattr(config, "DB_PATH", db_b)
 
     assert briefing.load_cached_briefing("yt_blogger", day) is None
+    assert briefing.load_cached_briefing("yt_blogger", other_day) is None
     assert legacy_cache.read_text(encoding="utf-8") == "database A cached text"
-    assert not (cache_dir / ".legacy-cache-binding.json").exists()
+    assert other_legacy_cache.read_text(encoding="utf-8") == "unrelated cached text"
 
     result = briefing.build_briefing(
         "yt_blogger",
@@ -172,10 +189,16 @@ def test_unbound_legacy_cache_is_not_adopted_after_default_db_changes(
     assert result.text == "database B regenerated text"
     assert legacy_cache.read_text(encoding="utf-8") == result.text
     binding = json.loads(
-        (cache_dir / ".legacy-cache-binding.json").read_text(encoding="utf-8")
+        briefing._legacy_cache_binding_path("yt_blogger", day).read_text(
+            encoding="utf-8"
+        )
     )
     assert binding["database_identity"] == config.db_path_identity(db_b)
     assert briefing.load_cached_briefing("yt_blogger", day) == result.text
+    assert briefing.load_cached_briefing("yt_blogger", other_day) is None
+    assert other_legacy_cache.read_text(encoding="utf-8") == "unrelated cached text"
+    assert not briefing._legacy_cache_binding_path("yt_blogger", other_day).exists()
+    assert obsolete_global_binding.exists()
 
 
 def test_load_cached_briefing_never_calls_llm(tmp_path, monkeypatch):
