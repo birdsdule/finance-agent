@@ -7,7 +7,6 @@ import os
 import secrets
 import subprocess
 import sys
-import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from typing import Any
 
 from . import config
 from .config import load_kols
+from .file_lock import advisory_file_lock
 from .ingest.youtube_source import IMPORT_EXTS
 from .store import Store
 
@@ -128,50 +128,8 @@ def _job_lock_path(job_id: str) -> Path:
 
 
 @contextmanager
-def _exclusive_file_lock(path: Path, timeout_message: str):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 10
-    while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            try:
-                owner = int(path.read_text(encoding="ascii").strip())
-            except (OSError, ValueError):
-                owner = None
-            try:
-                age = time.time() - path.stat().st_mtime
-            except FileNotFoundError:
-                continue
-            if (owner is not None and _pid_running(owner)) or (
-                owner is None and age < 30
-            ):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(timeout_message)
-                time.sleep(0.05)
-                continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            continue
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        finally:
-            os.close(fd)
-        break
-    try:
-        yield
-    finally:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-
-
-@contextmanager
 def _job_lock(job_id: str):
-    with _exclusive_file_lock(
+    with advisory_file_lock(
         _job_lock_path(job_id),
         "等待导入任务状态锁超时",
     ):
@@ -483,7 +441,7 @@ def _launch_lock(kol_id: str, db_path: str | Path | None = None):
     identity = config.db_path_identity(db_path)
     digest = sha256(f"{kol_id}\0{identity}".encode("utf-8")).hexdigest()[:16]
     path = config.IMPORT_JOB_DIR / f".launch-{digest}.lock"
-    with _exclusive_file_lock(path, "等待其他导入任务启动超时"):
+    with advisory_file_lock(path, "等待其他导入任务启动超时"):
         yield
 
 

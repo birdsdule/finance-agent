@@ -232,6 +232,56 @@ def test_concurrent_launches_create_only_one_job(monkeypatch, tmp_path):
     assert len(list(config.IMPORT_JOB_DIR.glob("*.json"))) == 1
 
 
+def test_job_lock_serializes_threads_without_unlinking_stable_file(
+    monkeypatch,
+    tmp_path,
+):
+    _paths(monkeypatch, tmp_path)
+    job_id = "shared-job"
+    lock_path = import_center._job_lock_path(job_id)
+    lock_path.parent.mkdir(parents=True)
+    original_contents = b"stable advisory lock"
+    lock_path.write_bytes(original_contents)
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_entered = threading.Event()
+    failures = []
+
+    def first_contender():
+        try:
+            with import_center._job_lock(job_id):
+                first_entered.set()
+                assert release_first.wait(timeout=2)
+        except Exception as exc:
+            failures.append(exc)
+
+    def second_contender():
+        try:
+            assert first_entered.wait(timeout=2)
+            with import_center._job_lock(job_id):
+                second_entered.set()
+        except Exception as exc:
+            failures.append(exc)
+
+    first = threading.Thread(target=first_contender)
+    second = threading.Thread(target=second_contender)
+    first.start()
+    assert first_entered.wait(timeout=2)
+    second.start()
+
+    assert not second_entered.wait(timeout=0.2)
+    assert lock_path.exists()
+    release_first.set()
+    first.join(timeout=2)
+    second.join(timeout=2)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert failures == []
+    assert second_entered.is_set()
+    assert lock_path.read_bytes() == original_contents
+
+
 def test_start_job_persists_resolved_db_path_and_worker_token(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
     default_db = tmp_path / "default.db"

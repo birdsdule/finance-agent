@@ -6,18 +6,26 @@ a briefing of that day, saved under consults/<date>/ like other reports.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import uuid
 from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from . import config
 from .config import load_kols
+from .file_lock import advisory_file_lock
 from .models import BeliefUnit
 from .store import Store
 
 log = logging.getLogger(__name__)
+
+_LEGACY_CACHE_BINDING_FILE = ".legacy-cache-binding.json"
+_LEGACY_CACHE_BINDING_LOCK_FILE = ".legacy-cache-binding.lock"
 
 BRIEF_SYSTEM = """\
 你是专业财经编辑，为投资者把 {name} 在 {day} 这期视频浓缩成一份简报。忠实原意、\
@@ -47,16 +55,99 @@ class BriefingResult:
     cached: bool = False  # True when returned from the persistent cache (no LLM call)
 
 
+def _legacy_cache_binding_path() -> Path:
+    return Path(config.BRIEF_CACHE_DIR) / _LEGACY_CACHE_BINDING_FILE
+
+
+def _legacy_cache_binding_lock_path() -> Path:
+    return Path(config.BRIEF_CACHE_DIR) / _LEGACY_CACHE_BINDING_LOCK_FILE
+
+
+def _identity_digest(identity: str) -> str:
+    return sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _read_legacy_cache_binding(path: Path) -> str | None:
+    try:
+        binding = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(binding, dict) or binding.get("version") != 1:
+        return None
+    identity = binding.get("database_identity")
+    digest = binding.get("database_identity_sha256")
+    if not isinstance(identity, str) or digest != _identity_digest(identity):
+        return None
+    return identity
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _uses_legacy_cache(
+    identity: str,
+    default_identity: str,
+    *,
+    bind_if_unclaimed: bool,
+) -> bool:
+    binding_path = _legacy_cache_binding_path()
+    binding_identity = _read_legacy_cache_binding(binding_path)
+    if binding_identity is not None:
+        return identity == binding_identity
+    if binding_path.exists() or identity != default_identity:
+        return False
+    if not bind_if_unclaimed:
+        return True
+
+    with advisory_file_lock(
+        _legacy_cache_binding_lock_path(),
+        "等待日报缓存绑定锁超时",
+    ):
+        binding_identity = _read_legacy_cache_binding(binding_path)
+        if binding_identity is not None:
+            return identity == binding_identity
+        if binding_path.exists():
+            return False
+        _atomic_write_json(
+            binding_path,
+            {
+                "version": 1,
+                "database_identity": identity,
+                "database_identity_sha256": _identity_digest(identity),
+            },
+        )
+        return True
+
+
 def _cache_path(
     kol_id: str,
     day: date,
     db_path: str | Path | None = None,
+    *,
+    bind_legacy: bool = False,
 ) -> Path:
     identity = config.db_path_identity(db_path)
     default_identity = config.db_path_identity(config.DB_PATH)
-    suffix = ""
-    if identity != default_identity:
-        suffix = f"_{sha256(identity.encode('utf-8')).hexdigest()[:12]}"
+    suffix = "" if _uses_legacy_cache(
+        identity,
+        default_identity,
+        bind_if_unclaimed=bind_legacy,
+    ) else (
+        f"_{_identity_digest(identity)[:12]}"
+    )
     return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}{suffix}.md"
 
 
@@ -67,6 +158,9 @@ def load_cached_briefing(
 ) -> str | None:
     """Return a persisted briefing without invoking the LLM."""
     path = _cache_path(kol_id, day, db_path)
+    if not path.exists():
+        return None
+    path = _cache_path(kol_id, day, db_path, bind_legacy=True)
     if not path.exists():
         return None
     return path.read_text(encoding="utf-8").strip()
@@ -103,8 +197,9 @@ def build_briefing(
 
     Read-through persistent cache: once generated, the raw text is stored under
     config.BRIEF_CACHE_DIR and reused only for the same normalized database path.
-    The default database keeps the legacy <kol>_<day>.md filename. Pass force=True
-    to regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
+    The first default database is persistently bound to the legacy <kol>_<day>.md
+    filename; later default-path changes use hashed filenames. Pass force=True to
+    regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
     `call` defaults to llm.call_text.
     """
     if call is None:
@@ -133,7 +228,6 @@ def build_briefing(
         return BriefingResult(f"（{iso} 当天没有已导入的视频）", cfg.name, day)
 
     urls = [r["url"] for r in rows]
-    cache = _cache_path(kol_id, day, resolved_db_path)
     if not force and (
         text := load_cached_briefing(kol_id, day, resolved_db_path)
     ) is not None:
@@ -146,6 +240,7 @@ def build_briefing(
         model=config.RESEARCH_MODEL,
         max_tokens=2000,
     ).strip()
+    cache = _cache_path(kol_id, day, resolved_db_path, bind_legacy=True)
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(text, encoding="utf-8")
     return BriefingResult(text, cfg.name, day, beliefs, urls, cached=False)
