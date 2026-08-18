@@ -13,6 +13,7 @@ from distillation_kol.automation.downloader import (
     ChromiumExtensionDownloader,
     DEFAULT_MINIMUM_DOWNLOAD_BYTES,
     DownloaderConfigError,
+    DownloaderErrorCategory,
     DownloaderRetryableError,
     EdgeDownloader,
     ExtensionInstallation,
@@ -435,6 +436,93 @@ def test_polling_accepts_only_exact_or_chrome_uniquify_filename(tmp_path, suffix
     )
 
     assert result == candidate
+
+
+def test_polling_waits_when_two_stable_controlled_candidates_are_ambiguous(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    exact = tmp_path / "Same title.mp4"
+    uniquified = tmp_path / "Same title (1).mp4"
+    exact.write_bytes(b"x" * 30)
+    uniquified.write_bytes(b"x" * 30)
+
+    def mutate(sleep_count):
+        if sleep_count == 2:
+            uniquified.unlink()
+
+    clock = FakeClock(mutate)
+
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=1,
+        timeout_seconds=4,
+        poll_interval_seconds=1,
+        monotonic=clock.monotonic,
+        wait=clock.sleep,
+        expected_filenames=("Same title.mp4",),
+    )
+
+    assert result == exact
+    assert clock.value == 2
+
+
+def test_polling_selects_stable_candidate_when_controlled_peer_is_incomplete(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    exact = tmp_path / "Same title.mp4"
+    incomplete = tmp_path / "Same title (1).mp4"
+    exact.write_bytes(b"x" * 30)
+    incomplete.write_bytes(b"x" * 30)
+    (tmp_path / "Same title (1).mp4.crdownload").write_bytes(b"x" * 10)
+    clock = FakeClock()
+
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=1,
+        timeout_seconds=3,
+        poll_interval_seconds=1,
+        monotonic=clock.monotonic,
+        wait=clock.sleep,
+        expected_filenames=("Same title.mp4",),
+    )
+
+    assert result == exact
+    assert clock.value == 1
+
+
+def test_polling_persistent_ambiguity_is_retryable_and_lists_safe_filenames(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    exact = tmp_path / "Same title.mp4"
+    uniquified = tmp_path / "Same title (1).mp4"
+    exact.write_bytes(b"x" * 30)
+    uniquified.write_bytes(b"x" * 30)
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        poll_for_completed_download(
+            tmp_path,
+            before,
+            minimum_file_size=10,
+            stable_seconds=1,
+            timeout_seconds=3,
+            poll_interval_seconds=1,
+            monotonic=clock.monotonic,
+            wait=clock.sleep,
+            expected_filenames=("Same title.mp4",),
+        )
+
+    error = exc_info.value
+    message = str(error)
+    assert error.code == "download_ambiguous"
+    assert error.category is DownloaderErrorCategory.RETRYABLE
+    assert error.retryable is True
+    assert clock.value == 3
+    assert exact.name in message
+    assert uniquified.name in message
+    assert str(tmp_path) not in message
+    assert "http" not in message.casefold()
 
 
 def test_polling_rejects_uncontrolled_filename_variant(tmp_path):

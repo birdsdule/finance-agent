@@ -362,6 +362,7 @@ def poll_for_completed_download(
             )
         )
         qualifying_paths: set[Path] = set()
+        stable_fallback_candidates: list[Path] = []
         for path, stamp in changed:
             if stamp.size <= minimum_file_size:
                 stable.pop(path, None)
@@ -378,12 +379,31 @@ def poll_for_completed_download(
                         stable.pop(path, None)
                         continue
                     return complete_event(matching[0], path)
-                return path
+                stable_fallback_candidates.append(path)
         for path in tuple(stable):
             if path not in qualifying_paths:
                 stable.pop(path, None)
 
+        if len(stable_fallback_candidates) == 1:
+            return stable_fallback_candidates[0]
         if now >= resolved_deadline:
+            if len(stable_fallback_candidates) > 1:
+                safe_names = ", ".join(
+                    json.dumps(
+                        _redact_sensitive_text(path.name),
+                        ensure_ascii=False,
+                    )
+                    for path in sorted(
+                        stable_fallback_candidates,
+                        key=lambda candidate: candidate.name.casefold(),
+                    )
+                )
+                raise DownloaderRetryableError(
+                    "download_ambiguous",
+                    "Multiple expected MP4 filenames created or changed after the "
+                    "format click remained complete at the download deadline: "
+                    f"{safe_names}. No candidate was selected; retry the download.",
+                )
             break
         wait(min(poll_interval_seconds, max(resolved_deadline - now, 0.0)))
 
