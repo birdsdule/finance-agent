@@ -75,6 +75,7 @@ def generate_scheduled_task_xml(
     user_sid: str | None = None,
     executable: str | Path | None = None,
     working_directory: str | Path | None = None,
+    db_path: str | Path | None = None,
 ) -> str:
     """Build a Task Scheduler 1.4 XML definition without registering it."""
     resolved = config.load_automation_settings() if settings is None else settings
@@ -132,7 +133,7 @@ def generate_scheduled_task_xml(
     actions = ElementTree.SubElement(task, _tag("Actions"), {"Context": "Author"})
     action = ElementTree.SubElement(actions, _tag("Exec"))
     _text_element(action, "Command", executable_path)
-    _text_element(action, "Arguments", TASK_ACTION_ARGUMENTS)
+    _text_element(action, "Arguments", _task_action_arguments(db_path))
     _text_element(action, "WorkingDirectory", working_path)
 
     body = ElementTree.tostring(task, encoding="unicode", short_empty_elements=False)
@@ -143,6 +144,7 @@ def install_scheduled_task(
     settings: config.AutomationSettings | None = None,
     now: datetime | None = None,
     *,
+    db_path: str | Path | None = None,
     runner: Runner = subprocess.run,
 ) -> None:
     """Register or replace the current user's daily automation task."""
@@ -152,6 +154,7 @@ def install_scheduled_task(
         resolved,
         now=now,
         user_sid=_current_user_sid(),
+        db_path=db_path,
     )
 
     environment = os.environ.copy()
@@ -327,6 +330,21 @@ def _iso_duration(minutes: int) -> str:
 
 def _absolute_path(value: str | Path) -> str:
     return str(Path(value).expanduser().resolve())
+
+
+def _task_action_arguments(db_path: str | Path | None) -> str:
+    if db_path is None:
+        return TASK_ACTION_ARGUMENTS
+    return subprocess.list2cmdline(
+        [
+            "-m",
+            "distillation_kol.cli",
+            "automate",
+            "youtube-daily",
+            "--db",
+            str(config.resolve_db_path(db_path)),
+        ]
+    )
 
 
 def _tag(name: str) -> str:

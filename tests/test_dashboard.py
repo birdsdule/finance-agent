@@ -14,7 +14,12 @@ import pytest
 pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from distillation_kol import briefing, config  # noqa: E402
+from distillation_kol import automation, briefing, config  # noqa: E402
+from distillation_kol.automation import (  # noqa: E402
+    AutomationLaunch,
+    AutomationStatus,
+    ScheduledTaskStatus,
+)
 from distillation_kol.models import RawItem, Source  # noqa: E402
 from distillation_kol.store import Store  # noqa: E402
 
@@ -42,11 +47,55 @@ def _patch_dashboard_runtime(monkeypatch, tmp_path, db):
     monkeypatch.setattr(config, "IMPORT_SETTINGS_FILE", tmp_path / "import-settings.json")
     monkeypatch.setattr(config, "IMPORT_JOB_DIR", tmp_path / "import-jobs")
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    settings = config.load_automation_settings(
+        {"DKOL_AUTOMATION_ROOT": str(tmp_path / "automation")},
+        project_root=tmp_path,
+    )
+    typed_status = AutomationStatus(
+        settings=settings,
+        scheduler=ScheduledTaskStatus(installed=False),
+        latest_run=None,
+        latest_video=None,
+        latest_import_job=None,
+        active_run=None,
+        active_pid_running=None,
+    )
+    action_calls = {"launch": [], "install": [], "uninstall": []}
+    monkeypatch.setattr(
+        automation,
+        "get_automation_status",
+        lambda *args, **kwargs: typed_status,
+    )
+    monkeypatch.setattr(
+        automation,
+        "launch_youtube_daily_process",
+        lambda *args, **kwargs: (
+            action_calls["launch"].append((args, kwargs))
+            or AutomationLaunch(
+                launched=True,
+                pid=4321,
+                argv=("python",),
+                cwd=tmp_path.resolve(),
+                log_path=tmp_path / "automation" / "logs" / "manual.log",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        automation,
+        "install_scheduled_task",
+        lambda *args, **kwargs: action_calls["install"].append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        automation,
+        "uninstall_scheduled_task",
+        lambda *args, **kwargs: action_calls["uninstall"].append((args, kwargs)) or True,
+    )
     # keep the smoke test offline: stub the price fetch so it falls back to sentiment
     import pandas as pd
     from distillation_kol.analytics import prices
     monkeypatch.setattr(prices, "fetch_prices",
                         lambda *a, **k: pd.DataFrame(columns=["Date", "Close"]))
+    return settings, typed_status, action_calls
 
 
 def test_dashboard_renders_tabs(tmp_path, monkeypatch):
@@ -62,6 +111,121 @@ def test_dashboard_renders_tabs(tmp_path, monkeypatch):
     assert at.tabs[0].label == "📥 导入中心"
     body = " ".join(str(m.value) for m in at.markdown)
     assert "观点面板" in body  # hero header rendered
+    assert "每日自动抓取" in body
+    assert "youtube.com/playlist" in body
+    assert any("installed=否" in item.value for item in at.caption)
+    labels = {button.label for button in at.button}
+    assert {
+        "立即检查",
+        "安装/更新定时任务",
+        "停用定时任务",
+        "刷新状态",
+    }.issubset(labels)
+
+
+def test_automation_controls_have_no_render_side_effects_and_pass_selected_db(
+    tmp_path,
+    monkeypatch,
+):
+    db = tmp_path / "selected.db"
+    _seed_db(db)
+    settings, _status, action_calls = _patch_dashboard_runtime(
+        monkeypatch,
+        tmp_path,
+        db,
+    )
+
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    assert action_calls == {"launch": [], "install": [], "uninstall": []}
+
+    next(button for button in at.button if button.label == "立即检查").click().run()
+    assert not at.exception
+    assert action_calls["launch"][0][1]["db_path"] == db
+    assert any("已在后台启动 PID 4321" in item.value for item in at.success)
+
+    next(
+        button for button in at.button if button.label == "安装/更新定时任务"
+    ).click().run()
+    assert not at.exception
+    assert action_calls["install"][-1] == ((settings,), {"db_path": db})
+
+    next(button for button in at.button if button.label == "停用定时任务").click().run()
+    assert not at.exception
+    assert action_calls["uninstall"][-1] == ((settings,), {})
+
+
+def test_automation_action_error_is_contained_and_actionable(tmp_path, monkeypatch):
+    db = tmp_path / "selected.db"
+    _seed_db(db)
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Chromium missing")
+
+    monkeypatch.setattr(automation, "launch_youtube_daily_process", fail)
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    next(button for button in at.button if button.label == "立即检查").click().run()
+
+    assert not at.exception
+    errors = " ".join(item.value for item in at.error)
+    assert "Chromium missing" in errors
+    assert "playwright install chromium" in errors
+
+
+def test_scheduler_action_errors_are_contained(tmp_path, monkeypatch):
+    db = tmp_path / "selected.db"
+    _seed_db(db)
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Task Scheduler unavailable")
+
+    monkeypatch.setattr(automation, "install_scheduled_task", fail)
+    monkeypatch.setattr(automation, "uninstall_scheduled_task", fail)
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    next(
+        button for button in at.button if button.label == "安装/更新定时任务"
+    ).click().run()
+    assert not at.exception
+    assert any("无法安装定时任务：Task Scheduler unavailable" in item.value for item in at.error)
+
+    next(button for button in at.button if button.label == "停用定时任务").click().run()
+    assert not at.exception
+    assert any("无法停用定时任务：Task Scheduler unavailable" in item.value for item in at.error)
+
+
+def test_automation_status_failure_does_not_crash_or_hide_controls(
+    tmp_path,
+    monkeypatch,
+):
+    db = tmp_path / "selected.db"
+    _seed_db(db)
+    settings, _status, action_calls = _patch_dashboard_runtime(
+        monkeypatch,
+        tmp_path,
+        db,
+    )
+    monkeypatch.setattr(
+        automation,
+        "get_automation_status",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("scheduler unavailable")),
+    )
+    monkeypatch.setattr(config, "load_automation_settings", lambda: settings)
+
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    assert any("无法读取自动化状态：scheduler unavailable" in item.value for item in at.error)
+    assert action_calls == {"launch": [], "install": [], "uninstall": []}
+    assert any(button.label == "立即检查" for button in at.button)
 
 
 def test_import_tab_lists_new_and_imported_files_but_selects_only_new(tmp_path, monkeypatch):
@@ -161,6 +325,7 @@ def test_import_tab_passes_selected_database_to_scan_and_job(
         button=lambda *args, **kwargs: True,
     )
     monkeypatch.setattr(dashboard, "st", fake_st)
+    monkeypatch.setattr(dashboard, "_render_daily_automation", lambda db_path: None)
     monkeypatch.setattr(dashboard, "load_import_directory", lambda: tmp_path)
     monkeypatch.setattr(dashboard, "save_import_directory", lambda directory: None)
     def fake_latest(kol_id, db_path=None):

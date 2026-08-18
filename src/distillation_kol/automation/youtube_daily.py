@@ -241,6 +241,7 @@ def run_youtube_daily(
                     run_id=run_id,
                     started_at=started_at,
                     playlist_url=resolved.playlist_url,
+                    pid=os.getpid(),
                 ),
                 resolved,
             )

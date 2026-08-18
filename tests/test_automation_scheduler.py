@@ -181,6 +181,31 @@ def test_task_xml_uses_absolute_python_working_directory_and_escaped_description
     ) == str(working_directory)
 
 
+def test_task_xml_embeds_selected_database_with_windows_safe_quoting(tmp_path):
+    selected_db = tmp_path / "Data Files" / "selected dkol.db"
+
+    root = _parse(
+        scheduler.generate_scheduled_task_xml(
+            _settings(tmp_path),
+            now=datetime(2026, 8, 18, 9, 0),
+            user_sid=USER_SID,
+            db_path=selected_db,
+        )
+    )
+
+    arguments = _find_text(root, "task:Actions/task:Exec/task:Arguments")
+    assert arguments == subprocess.list2cmdline(
+        [
+            "-m",
+            "distillation_kol.cli",
+            "automate",
+            "youtube-daily",
+            "--db",
+            str(selected_db.resolve()),
+        ]
+    )
+
+
 def test_generate_task_xml_loads_automation_settings_lazily(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     calls = []
@@ -240,6 +265,32 @@ def test_install_registers_xml_from_stdin_with_safe_task_name(
         == "-m distillation_kol.cli automate youtube-daily"
     )
     assert list(tmp_path.rglob("*.xml")) == []
+
+
+def test_install_passes_selected_database_to_registered_action(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    selected_db = tmp_path / "selected.db"
+    calls = []
+
+    monkeypatch.setattr(scheduler.sys, "platform", "win32")
+    monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
+
+    def runner(args, **kwargs):
+        calls.append((args, kwargs))
+        return _completed(stdout="SUCCESS")
+
+    scheduler.install_scheduled_task(
+        settings,
+        db_path=selected_db,
+        runner=runner,
+    )
+
+    root = _parse(calls[0][1]["input"])
+    assert "--db" in _find_text(root, "task:Actions/task:Exec/task:Arguments")
+    assert str(selected_db.resolve()) in _find_text(
+        root,
+        "task:Actions/task:Exec/task:Arguments",
+    )
 
 
 def test_install_failure_reports_safe_output(tmp_path, monkeypatch):

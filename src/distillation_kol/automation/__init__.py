@@ -57,6 +57,8 @@ from .state import (  # noqa: E402
     StateRevisionConflictError,
     StateStore,
     VideoRecord,
+    load_latest_in_progress_run_record,
+    load_latest_run_record,
 )
 from .downloader import (  # noqa: E402
     ChromiumExtensionDownloader,
@@ -78,10 +80,23 @@ from .scheduler import (  # noqa: E402
     install_scheduled_task,
     uninstall_scheduled_task,
 )
+from .control import (  # noqa: E402
+    AutomationLaunch,
+    AutomationLaunchError,
+    AutomationStatus,
+    AutomationStatusError,
+    get_automation_status,
+    launch_youtube_daily_process,
+    safe_error_message,
+)
 
 __all__ = [
+    "AutomationLaunch",
+    "AutomationLaunchError",
     "AutomationState",
     "AutomationStateError",
+    "AutomationStatus",
+    "AutomationStatusError",
     "ChromiumExtensionDownloader",
     "DownloaderConfigError",
     "DownloaderError",
@@ -109,6 +124,11 @@ __all__ = [
     "generate_scheduled_task_xml",
     "get_scheduled_task_status",
     "install_scheduled_task",
+    "get_automation_status",
     "run_youtube_daily",
+    "launch_youtube_daily_process",
+    "load_latest_in_progress_run_record",
+    "load_latest_run_record",
+    "safe_error_message",
     "uninstall_scheduled_task",
 ]

@@ -250,6 +250,7 @@ class InProgressRunRecord:
     run_id: str
     started_at: str
     playlist_url: str
+    pid: int | None = None
     status: str = "in_progress"
     version: int = RUN_MARKER_VERSION
 
@@ -259,6 +260,7 @@ class InProgressRunRecord:
             "run_id": self.run_id,
             "started_at": self.started_at,
             "playlist_url": self.playlist_url,
+            "pid": self.pid,
             "status": self.status,
         }
 
@@ -278,6 +280,7 @@ class InProgressRunRecord:
             run_id=_string(payload, "run_id"),
             started_at=_string(payload, "started_at"),
             playlist_url=_string(payload, "playlist_url"),
+            pid=_optional_positive_integer(payload, "pid"),
             status=status,
         )
 
@@ -443,6 +446,33 @@ def load_in_progress_run_record(
         return None
     except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
         raise AutomationStateError(f"Cannot read automation run marker {path}: {exc}") from exc
+
+
+def load_latest_run_record(
+    settings: config.AutomationSettings | None = None,
+) -> RunRecord | None:
+    resolved = _settings(settings)
+    if not resolved.runs_dir.exists():
+        return None
+    records = [
+        record
+        for path in resolved.runs_dir.glob("*.json")
+        if not path.name.endswith(RUN_MARKER_SUFFIX)
+        and (record := load_run_record(path.stem, resolved)) is not None
+    ]
+    return max(records, key=lambda record: (record.started_at, record.run_id), default=None)
+
+
+def load_latest_in_progress_run_record(
+    settings: config.AutomationSettings | None = None,
+) -> InProgressRunRecord | None:
+    resolved = _settings(settings)
+    records = [
+        record
+        for run_id in list_in_progress_run_ids(resolved)
+        if (record := load_in_progress_run_record(run_id, resolved)) is not None
+    ]
+    return max(records, key=lambda record: (record.started_at, record.run_id), default=None)
 
 
 def list_in_progress_run_ids(
@@ -632,6 +662,15 @@ def _integer(
     return value
 
 
+def _optional_positive_integer(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{key} must be a positive integer or null")
+    return value
+
+
 def _boolean(data: dict[str, Any], key: str, *, default: bool) -> bool:
     value = data.get(key, default)
     if not isinstance(value, bool):
@@ -685,6 +724,8 @@ __all__ = [
     "ensure_automation_directories",
     "list_in_progress_run_ids",
     "load_in_progress_run_record",
+    "load_latest_in_progress_run_record",
+    "load_latest_run_record",
     "load_run_record",
     "load_state",
     "remove_in_progress_run_record",

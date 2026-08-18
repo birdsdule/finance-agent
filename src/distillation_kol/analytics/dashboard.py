@@ -19,8 +19,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from distillation_kol import config
 from datetime import timedelta
+
+from distillation_kol import automation, config
 from distillation_kol.analytics import (
     StockNote,
     build_notes,
@@ -452,9 +453,182 @@ def _render_import_job(job: dict) -> None:
                 st.code(error)
 
 
+def _render_daily_automation(db_path: Path) -> None:
+    st.markdown("#### 每日自动抓取")
+    status = None
+    settings = None
+    status_failure = None
+    try:
+        status = automation.get_automation_status(db_path=db_path)
+        settings = status.settings
+    except Exception as exc:  # noqa: BLE001 - status must not crash the dashboard
+        status_failure = automation.safe_error_message(exc)
+        try:
+            settings = config.load_automation_settings()
+        except Exception:
+            settings = None
+
+    if settings is not None:
+        playlist_url = settings.playlist_url
+        st.markdown(f"播放列表：[{playlist_url}]({playlist_url})")
+    else:
+        st.caption("播放列表配置不可用。")
+
+    details: list[str] = []
+    if status_failure is not None:
+        st.error(f"无法读取自动化状态：{status_failure}")
+        details.append(f"status: {status_failure}")
+    elif status is not None:
+        scheduler = status.scheduler
+        if scheduler is None:
+            st.caption("定时任务：状态不可用")
+        else:
+            st.caption(
+                "定时任务："
+                f"installed={_yes_no(scheduler.installed)} · "
+                f"enabled={_yes_no(scheduler.enabled)} · "
+                f"state={scheduler.state or '—'} · "
+                f"next={_display_time(scheduler.next_run_time)} · "
+                f"last={_display_time(scheduler.last_run_time)} · "
+                f"result={scheduler.last_result if scheduler.last_result is not None else '—'}"
+            )
+
+        latest_run = status.latest_run
+        if latest_run is None:
+            st.caption("最近运行：暂无")
+        else:
+            st.caption(
+                "最近运行："
+                f"{latest_run.started_at} · outcome={latest_run.outcome.value} · "
+                f"retryable={_yes_no(latest_run.retryable)} · "
+                f"errors={len(latest_run.errors)}"
+            )
+            details.extend(
+                f"run: {automation.safe_error_message(error)}"
+                for error in latest_run.errors
+            )
+
+        video = status.latest_video
+        if video is None:
+            st.caption("最近视频：暂无")
+        else:
+            import_status = "—"
+            import_job = status.latest_import_job
+            if (
+                import_job is not None
+                and video.import_job_id
+                and import_job.get("id") == video.import_job_id
+            ):
+                import_status = str(import_job.get("status") or "—")
+            elif video.import_job_id:
+                import_status = video.import_job_id
+            st.caption(
+                f"最近视频：{video.title} ({video.video_id}) · "
+                f"download={video.download_status.value} · "
+                f"import={import_status} · final={video.final_status.value}"
+            )
+            if video.error:
+                details.append(f"video: {automation.safe_error_message(video.error)}")
+
+        import_job = status.latest_import_job
+        if import_job is not None:
+            st.caption(
+                "最近导入："
+                f"{import_job.get('id') or '—'} · "
+                f"status={import_job.get('status') or '—'} · "
+                f"stage={import_job.get('stage') or '—'}"
+            )
+            details.extend(
+                f"import: {automation.safe_error_message(error)}"
+                for error in import_job.get("errors", [])
+            )
+
+        active_run = status.active_run
+        if active_run is None:
+            st.caption("当前进程：无活动标记")
+        else:
+            st.caption(
+                "当前进程："
+                f"marker={active_run.run_id} · pid={active_run.pid or '—'} · "
+                f"running={_yes_no(status.active_pid_running)}"
+            )
+        details.extend(
+            f"{error.component}: {automation.safe_error_message(error.message)}"
+            for error in status.errors
+        )
+
+    c1, c2, c3, c4 = st.columns(4)
+    if c1.button("立即检查", key="automation-run-now"):
+        try:
+            launched = automation.launch_youtube_daily_process(
+                settings,
+                db_path=db_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - action errors stay in-page
+            st.error(
+                "无法启动每日自动抓取："
+                f"{automation.safe_error_message(exc)}。"
+                "请安装 `.[automation]`、运行 "
+                "`python -m playwright install chromium`，并确认 Edge 下载扩展已启用。"
+            )
+        else:
+            if launched.launched:
+                st.success(
+                    f"已在后台启动 PID {launched.pid}；日志：{launched.log_path}"
+                )
+            else:
+                st.info(
+                    f"已有自动化运行中（PID {launched.pid or '未知'}），未重复启动。"
+                )
+    if c2.button("安装/更新定时任务", key="automation-install-task"):
+        try:
+            resolved = settings or config.load_automation_settings()
+            automation.install_scheduled_task(resolved, db_path=db_path)
+        except Exception as exc:  # noqa: BLE001 - action errors stay in-page
+            st.error(f"无法安装定时任务：{automation.safe_error_message(exc)}")
+        else:
+            st.success("定时任务已安装/更新。")
+    if c3.button("停用定时任务", key="automation-uninstall-task"):
+        try:
+            resolved = settings or config.load_automation_settings()
+            removed = automation.uninstall_scheduled_task(resolved)
+        except Exception as exc:  # noqa: BLE001 - action errors stay in-page
+            st.error(f"无法停用定时任务：{automation.safe_error_message(exc)}")
+        else:
+            st.success("定时任务已停用。" if removed else "定时任务已处于停用状态。")
+    if c4.button("刷新状态", key="automation-refresh-status"):
+        st.rerun()
+
+    if details:
+        with st.expander(f"自动化详情/错误（{len(details)}）"):
+            for detail in details:
+                st.code(detail)
+    st.divider()
+
+
+def _yes_no(value: bool | None) -> str:
+    if value is None:
+        return "—"
+    return "是" if value else "否"
+
+
+def _display_time(value: object) -> str:
+    if value is None:
+        return "—"
+    astimezone = getattr(value, "astimezone", None)
+    if astimezone is not None:
+        try:
+            value = astimezone()
+        except (OSError, ValueError):
+            pass
+    strftime = getattr(value, "strftime", None)
+    return strftime("%Y-%m-%d %H:%M") if strftime is not None else str(value)
+
+
 def _render_import_tab(kol_id: str, db_path: Path) -> None:
     st.markdown("### 📥 视频导入中心")
     st.caption("本地扫描与数据库去重不调用 LLM；只有观点蒸馏和日报生成会调用模型。")
+    _render_daily_automation(db_path)
 
     directory = st.text_input(
         "导入目录",

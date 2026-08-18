@@ -1,4 +1,4 @@
-"""命令行入口：init / status / ingest / distill / update / ask / brief / debate。
+"""命令行入口：内容管线、仪表板与每日 YouTube 自动化控制。
 
 P0 实现 init / status；其余子命令在后续阶段接入对应模块，
 当前未实现的会给出友好提示而非崩溃。
@@ -263,21 +263,178 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
 def cmd_automate_youtube_daily(args: argparse.Namespace) -> int:
     """Run the approved daily YouTube coordinator once for Task Scheduler."""
-    from .automation import RunOutcome, RunStatus, run_youtube_daily
+    from .automation import RunOutcome, run_youtube_daily, safe_error_message
 
     try:
-        result = run_youtube_daily()
-        print(f"youtube-daily: {result.outcome}")
-        nonretryable_failure = (
-            result.status == RunStatus.FAILURE and not result.retryable
+        result = run_youtube_daily(
+            dry_run=args.dry_run,
+            db_path=args.db,
         )
     except Exception:
         print("youtube-daily: unexpected failure", file=sys.stderr)
         return 1
 
-    if result.outcome == RunOutcome.CONFIGURATION_ERROR or nonretryable_failure:
+    selected = ",".join(result.selected_video_ids) or "-"
+    downloaded = ",".join(result.downloaded_video_ids) or "-"
+    print(
+        f"youtube-daily: outcome={result.outcome.value} status={result.status.value} "
+        f"retryable={str(result.retryable).lower()}"
+    )
+    print(
+        f"selected={selected} downloaded={downloaded} "
+        f"import_job={result.import_job_id or '-'} errors={len(result.errors)}"
+    )
+    for error in result.errors:
+        print(f"error={safe_error_message(error)}")
+
+    if result.outcome == RunOutcome.CONFIGURATION_ERROR:
+        return 2
+    if result.status.value == "failure" and not result.retryable:
         return 1
+    if result.status.value == "failure" and result.retryable:
+        return 75
     return 0
+
+
+def cmd_automate_install_task(args: argparse.Namespace) -> int:
+    """Install or replace the current user's daily Task Scheduler task."""
+    from .automation import install_scheduled_task, safe_error_message
+
+    try:
+        settings = config.load_automation_settings()
+        install_scheduled_task(settings, db_path=args.db)
+    except config.AutomationConfigError as exc:
+        print(f"install-task: configuration error: {safe_error_message(exc)}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"install-task: failed: {safe_error_message(exc)}", file=sys.stderr)
+        return 1
+    print(
+        "install-task: installed "
+        f"name={_inline(settings.scheduler_task_name)} "
+        f"start={settings.daily_start.strftime('%H:%M')} "
+        f"end={settings.daily_end.strftime('%H:%M')} "
+        f"repeat={settings.repeat_minutes}m"
+    )
+    return 0
+
+
+def cmd_automate_uninstall_task(args: argparse.Namespace) -> int:
+    """Idempotently remove the current user's daily Task Scheduler task."""
+    from .automation import safe_error_message, uninstall_scheduled_task
+
+    try:
+        settings = config.load_automation_settings()
+        removed = uninstall_scheduled_task(settings)
+    except config.AutomationConfigError as exc:
+        print(
+            f"uninstall-task: configuration error: {safe_error_message(exc)}",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception as exc:
+        print(f"uninstall-task: failed: {safe_error_message(exc)}", file=sys.stderr)
+        return 1
+    outcome = "removed" if removed else "already absent"
+    print(f"uninstall-task: {outcome} name={_inline(settings.scheduler_task_name)}")
+    return 0
+
+
+def cmd_automate_status(args: argparse.Namespace) -> int:
+    """Print scheduler, run, video, import, and active process status."""
+    from .automation import get_automation_status, safe_error_message
+
+    try:
+        settings = config.load_automation_settings()
+        status = get_automation_status(settings, db_path=args.db)
+    except config.AutomationConfigError as exc:
+        print(f"automation-status: configuration error: {safe_error_message(exc)}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"automation-status: failed: {safe_error_message(exc)}", file=sys.stderr)
+        return 1
+
+    scheduler = status.scheduler
+    if scheduler is None:
+        print("scheduler: unavailable")
+    else:
+        print(
+            "scheduler: "
+            f"installed={str(scheduler.installed).lower()} "
+            f"enabled={_optional_bool(scheduler.enabled)} "
+            f"state={_inline(scheduler.state or '-')} "
+            f"next={_format_datetime(scheduler.next_run_time)} "
+            f"last={_format_datetime(scheduler.last_run_time)} "
+            f"result={scheduler.last_result if scheduler.last_result is not None else '-'}"
+        )
+
+    latest_run = status.latest_run
+    if latest_run is None:
+        print("latest-run: none")
+    else:
+        print(
+            "latest-run: "
+            f"started={_inline(latest_run.started_at)} "
+            f"outcome={latest_run.outcome.value} status={latest_run.status.value} "
+            f"retryable={str(latest_run.retryable).lower()} "
+            f"errors={len(latest_run.errors)}"
+        )
+
+    video = status.latest_video
+    if video is None:
+        print("latest-video: none")
+    else:
+        print(
+            "latest-video: "
+            f"id={video.video_id} title={_inline(video.title)} "
+            f"download={video.download_status.value} "
+            f"import_job={video.import_job_id or '-'} final={video.final_status.value}"
+        )
+
+    import_job = status.latest_import_job
+    if import_job is None:
+        print("latest-import: none")
+    else:
+        print(
+            "latest-import: "
+            f"id={_inline(str(import_job.get('id') or '-'))} "
+            f"status={_inline(str(import_job.get('status') or '-'))} "
+            f"stage={_inline(str(import_job.get('stage') or '-'))}"
+        )
+
+    active = status.active_run
+    if active is None:
+        print("active-run: none")
+    else:
+        print(
+            "active-run: "
+            f"id={active.run_id} pid={active.pid or '-'} "
+            f"running={_optional_bool(status.active_pid_running)} "
+            f"started={_inline(active.started_at)}"
+        )
+    for error in status.errors:
+        print(
+            f"status-error[{_inline(error.component)}]={safe_error_message(error.message)}",
+            file=sys.stderr,
+        )
+    return 1 if status.errors else 0
+
+
+def _inline(value: object) -> str:
+    text = "".join(
+        character if character.isprintable() or character.isspace() else "?"
+        for character in str(value)
+    )
+    return " ".join(text.split())
+
+
+def _optional_bool(value: bool | None) -> str:
+    return "-" if value is None else str(value).lower()
+
+
+def _format_datetime(value: object) -> str:
+    isoformat = getattr(value, "isoformat", None)
+    return isoformat(timespec="seconds") if isoformat is not None else "-"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -354,10 +511,48 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("automate", help="run automation actions")
     automate = sp.add_subparsers(dest="automation_cmd", required=True)
-    automate.add_parser(
+    youtube_daily = automate.add_parser(
         "youtube-daily",
-        help="run one daily YouTube automation cycle",
-    ).set_defaults(func=cmd_automate_youtube_daily)
+        help="run one cycle (retryable failure exits 75; scheduled repeats continue)",
+    )
+    youtube_daily.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="discover and report selection without downloading or importing",
+    )
+    youtube_daily.add_argument(
+        "--db",
+        default=None,
+        help="import database path (default: DKOL_DB_PATH/data/dkol.db)",
+    )
+    youtube_daily.set_defaults(func=cmd_automate_youtube_daily)
+
+    install_task = automate.add_parser(
+        "install-task",
+        help="install or update the Windows daily scheduled task",
+    )
+    install_task.add_argument(
+        "--db",
+        default=None,
+        help="database path embedded in the scheduled command",
+    )
+    install_task.set_defaults(func=cmd_automate_install_task)
+
+    automate.add_parser(
+        "uninstall-task",
+        help="remove the Windows daily scheduled task (idempotent)",
+    ).set_defaults(func=cmd_automate_uninstall_task)
+
+    automation_status = automate.add_parser(
+        "status",
+        help="show scheduler, latest run/video/import, and active process status",
+    )
+    automation_status.add_argument(
+        "--db",
+        default=None,
+        help="import database path used for import-job status",
+    )
+    automation_status.set_defaults(func=cmd_automate_status)
 
     return p
 
