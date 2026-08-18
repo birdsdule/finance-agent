@@ -23,6 +23,10 @@ CHUNK_OVERLAP = 400
 _VALID_STANCES = {s.value for s in Stance}
 
 
+class ExtractionError(RuntimeError):
+    """The model response could not produce a trustworthy extraction result."""
+
+
 def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP) -> list[str]:
     text = text.strip()
     if len(text) <= size:
@@ -63,22 +67,35 @@ def _parse(raw: str) -> list[ExtractedBelief]:
     """
     try:
         data = json.loads(raw)
-    except Exception as e:  # noqa: BLE001 - tolerate stray wrapping / non-JSON
-        log.warning("could not parse extraction JSON: %s", e)
-        return []
-    if isinstance(data, dict):
-        items = data.get("beliefs", [])
-    elif isinstance(data, list):
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as e:
+        raise ExtractionError(f"could not parse extraction JSON: {e}") from e
+
+    if isinstance(data, list):
         items = data
+    elif isinstance(data, dict):
+        if "beliefs" not in data:
+            raise ExtractionError(
+                "invalid extraction response: expected a 'beliefs' list"
+            )
+        items = data["beliefs"]
     else:
-        items = []
+        raise ExtractionError(
+            "invalid extraction response: expected a JSON list or object"
+        )
     if not isinstance(items, list):
-        return []
+        raise ExtractionError(
+            "invalid extraction response: 'beliefs' must be a list"
+        )
+
     out: list[ExtractedBelief] = []
     for it in items:
         belief = _coerce_belief(it)
         if belief is not None:
             out.append(belief)
+    if items and not out:
+        raise ExtractionError(
+            "invalid extraction response: no structurally valid beliefs"
+        )
     return out
 
 

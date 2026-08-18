@@ -1,6 +1,8 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from distillation_kol import config, pipeline
 from distillation_kol.distill import extractor
 from distillation_kol.distill.extractor import chunk_text, extract_beliefs
@@ -82,9 +84,34 @@ def test_extract_beliefs_skips_only_the_unfixable_belief():
     assert [b.subject for b in beliefs] == ["TSLA"]
 
 
-def test_extract_beliefs_tolerates_non_json():
-    beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: "sorry, no JSON here")
+def test_extract_beliefs_allows_valid_empty_list():
+    beliefs = extract_beliefs(_item(), call=lambda s, u, model=None: "[]")
     assert beliefs == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "sorry, no JSON here",
+        json.dumps({"beliefs": {}}),
+        json.dumps({"unexpected": []}),
+    ],
+)
+def test_extract_beliefs_rejects_malformed_or_non_list_output(payload):
+    with pytest.raises(extractor.ExtractionError, match="extraction"):
+        extract_beliefs(_item(), call=lambda s, u, model=None: payload)
+
+
+def test_extract_beliefs_rejects_non_empty_batch_with_no_valid_beliefs():
+    payload = json.dumps({
+        "beliefs": [
+            {"type": "not_a_real_type", "subject": "X"},
+            "not an object",
+        ]
+    })
+
+    with pytest.raises(extractor.ExtractionError, match="no structurally valid beliefs"):
+        extract_beliefs(_item(), call=lambda s, u, model=None: payload)
 
 
 def test_pipeline_distill_keeps_integer_return(monkeypatch, tmp_path):
@@ -113,3 +140,41 @@ def test_pipeline_distill_keeps_integer_return(monkeypatch, tmp_path):
 
     assert type(inserted) is int
     assert inserted == 1
+
+
+def test_pipeline_marks_valid_empty_extraction_distilled(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "dkol.db")
+    with Store(config.DB_PATH) as store:
+        item_id = store.add_raw_item(_item())
+
+    from distillation_kol import llm
+
+    monkeypatch.setattr(llm, "call_json", lambda *args, **kwargs: "[]")
+
+    report = pipeline.distill_report("yt_blogger")
+
+    assert report.inserted == 0
+    assert report.errors == ()
+    with Store(config.DB_PATH) as store:
+        assert item_id not in {
+            item.id for item in store.pending_raw_items("yt_blogger")
+        }
+
+
+def test_pipeline_keeps_malformed_extraction_pending(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "dkol.db")
+    with Store(config.DB_PATH) as store:
+        item_id = store.add_raw_item(_item())
+
+    from distillation_kol import llm
+
+    monkeypatch.setattr(llm, "call_json", lambda *args, **kwargs: "not JSON")
+
+    report = pipeline.distill_report("yt_blogger")
+
+    assert report.inserted == 0
+    assert len(report.errors) == 1
+    assert report.errors[0].item_id == item_id
+    assert "extraction" in report.errors[0].message
+    with Store(config.DB_PATH) as store:
+        assert [item.id for item in store.pending_raw_items("yt_blogger")] == [item_id]

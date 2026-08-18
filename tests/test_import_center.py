@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 from datetime import date, datetime, timezone
@@ -7,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from distillation_kol import config, import_center, import_worker
-from distillation_kol.models import BeliefType, BeliefUnit, RawItem, Source, Stance
+from distillation_kol.models import RawItem, Source
 from distillation_kol.pipeline import DistillReport
 from distillation_kol.store import Store
 
@@ -323,26 +324,24 @@ def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
         "ingest_days",
         lambda kol_id, files: [date(2026, 8, 18)],
     )
-    from distillation_kol.distill import extractor
+    from distillation_kol import llm
 
-    def fake_extract(item):
-        if item.id == failed_id:
-            raise RuntimeError("malformed model response")
-        return [
-            BeliefUnit(
-                kol_id=item.kol_id,
-                type=BeliefType.POSITION,
-                subject="NVDA",
-                statement="I remain bullish on NVDA",
-                stance=Stance.BULLISH,
-                quote="看多 NVDA",
-                effective_date=item.published_at.date(),
-                source_item_id=item.id,
-                source_url=item.url,
-            )
-        ]
+    def fake_call(system, user, model=None):
+        if "failed extraction" in user:
+            return "malformed model response"
+        return json.dumps({
+            "beliefs": [
+                {
+                    "type": "position",
+                    "subject": "NVDA",
+                    "statement": "I remain bullish on NVDA",
+                    "stance": "bullish",
+                    "quote": "看多 NVDA",
+                }
+            ]
+        })
 
-    monkeypatch.setattr(extractor, "extract_beliefs", fake_extract)
+    monkeypatch.setattr(llm, "call_json", fake_call)
     monkeypatch.setattr(
         import_worker,
         "_save_briefing",
@@ -355,7 +354,7 @@ def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
     assert result["beliefs_added"] == 1
     assert any(
         "manual://yt_blogger/failed.txt" in error
-        and "malformed model response" in error
+        and "could not parse extraction JSON" in error
         for error in result["errors"]
     )
     with Store(config.DB_PATH) as store:
