@@ -16,7 +16,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import config
 from ..file_lock import advisory_file_lock
-from ..import_center import active_job, find_jobs_for_paths, load_job, start_import_job
+from ..import_center import (
+    active_job,
+    find_jobs_for_paths,
+    load_job,
+    refresh_job,
+    start_import_job,
+)
 from . import (
     AutomationState,
     ChromiumExtensionDownloader,
@@ -267,6 +273,41 @@ def _run_locked(
             progress.errors.extend(sync_errors)
             progress.retryable = sync_retryable
         state = store.load()
+        pending_import_retries = _pending_import_retries(state)
+        if (
+            not dry_run
+            and pending_import_retries
+            and not _has_pending_download_work(state)
+        ):
+            pending = _merge_pending_records(
+                _downloaded_records(state),
+                pending_import_retries,
+            )
+            for video_id, _ in pending:
+                _append_unique(progress.downloaded, video_id)
+            import_outcome = _start_or_defer_import(
+                store=store,
+                pending=pending,
+                settings=settings,
+                db_path=db_path,
+                progress=progress,
+            )
+            if import_outcome is not None:
+                outcome, status = import_outcome
+                if progress.errors and outcome in {
+                    RunOutcome.COMPLETED,
+                    RunOutcome.DOWNLOADED_IMPORT_STARTED,
+                }:
+                    outcome = RunOutcome.COMPLETED_WITH_ERRORS
+                return _finish(
+                    run_id,
+                    started_at,
+                    settings,
+                    progress,
+                    outcome=outcome,
+                    status=status,
+                    retryable=progress.retryable,
+                )
         first_state = state.last_known_video_id is None
         entries, selected, browser_error = _discover_and_download(
             store=store,
@@ -309,7 +350,11 @@ def _run_locked(
         if selected:
             _advance_baseline(store, entries, first_state=first_state)
 
-        pending = _downloaded_records(store.load())
+        pending_state = store.load()
+        pending = _merge_pending_records(
+            _downloaded_records(pending_state),
+            _pending_import_retries(pending_state),
+        )
         for video_id, _ in pending:
             _append_unique(progress.downloaded, video_id)
 
@@ -698,14 +743,11 @@ def _synchronize_import_jobs(
         record.import_job_id
         for record in state.videos.values()
         if record.import_job_id
-        and not (
-            record.retryable
-            and record.import_job_id in record.consumed_import_job_ids
-        )
+        and record.import_job_id not in record.consumed_import_job_ids
     }
     for job_id in sorted(job_ids):
         try:
-            job = load_job(job_id)
+            job = refresh_job(load_job(job_id))
             if job is None:
                 raise RuntimeError(f"Import job {job_id} could not be loaded.")
             if not _job_matches_scope(job, settings=settings, db_path=db_path):
@@ -885,6 +927,59 @@ def _downloaded_records(state: AutomationState) -> list[tuple[str, str]]:
     return [(video_id, path) for _, video_id, path in candidates]
 
 
+def _pending_import_retries(state: AutomationState) -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str, str]] = []
+    for video_id, record in state.videos.items():
+        if (
+            record.download_status != VideoStatus.DOWNLOADED
+            or record.final_status != VideoStatus.FAILED
+            or not record.retryable
+            or not record.download_path
+            or (
+                record.import_job_id is not None
+                and record.import_job_id not in record.consumed_import_job_ids
+            )
+        ):
+            continue
+        path = Path(record.download_path)
+        if not path.is_file():
+            continue
+        candidates.append((record.first_seen_at, video_id, str(path.resolve())))
+    candidates.sort()
+    return [(video_id, path) for _, video_id, path in candidates]
+
+
+def _has_pending_download_work(state: AutomationState) -> bool:
+    for record in state.videos.values():
+        if record.download_status in {
+            VideoStatus.DISCOVERED,
+            VideoStatus.DOWNLOADING,
+        }:
+            return True
+        if not record.retryable:
+            continue
+        if record.download_status == VideoStatus.FAILED:
+            return True
+        if record.final_status == VideoStatus.FAILED:
+            if not record.download_path or not Path(record.download_path).is_file():
+                return True
+    return False
+
+
+def _merge_pending_records(
+    *groups: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    seen_video_ids: set[str] = set()
+    for group in groups:
+        for item in group:
+            if item[0] in seen_video_ids:
+                continue
+            seen_video_ids.add(item[0])
+            merged.append(item)
+    return merged
+
+
 def _start_or_defer_import(
     *,
     store: StateStore,
@@ -917,10 +1012,14 @@ def _start_or_defer_import(
         )
         progress.errors.extend(sync_errors)
         progress.retryable = progress.retryable or sync_retryable
-        pending = _downloaded_records(store.load())
+        synchronized_state = store.load()
+        pending = _merge_pending_records(
+            _downloaded_records(synchronized_state),
+            _pending_import_retries(synchronized_state),
+        )
         if not pending:
             recovered_statuses = {
-                store.load().videos[video_id].final_status
+                synchronized_state.videos[video_id].final_status
                 for video_id in recovered_video_ids
             }
             if VideoStatus.FAILED in recovered_statuses:
@@ -1040,11 +1139,15 @@ def _attach_persisted_import_jobs(
 ) -> set[str]:
     if not pending:
         return set()
-    jobs = find_jobs_for_paths(
-        settings.kol_id,
-        [path for _, path in pending],
-        db_path=db_path,
-    )
+    jobs = [
+        refreshed
+        for job in find_jobs_for_paths(
+            settings.kol_id,
+            [path for _, path in pending],
+            db_path=db_path,
+        )
+        if (refreshed := refresh_job(job)) is not None
+    ]
     state = store.load()
     assignments: dict[str, tuple[dict[str, Any], list[tuple[str, str]]]] = {}
     for video_id, path in pending:

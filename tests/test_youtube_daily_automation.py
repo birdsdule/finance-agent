@@ -139,6 +139,8 @@ class FakeImports:
         self.db_path = Path(db_path).resolve()
         self.jobs = {}
         self.start_calls = []
+        self.refresh_calls = []
+        self.refresh_hook = None
         self.active_value = None
         self.start_error = None
         self.quick_status = "queued"
@@ -196,6 +198,12 @@ class FakeImports:
     def load_job(self, job_id):
         return self.jobs.get(job_id)
 
+    def refresh_job(self, job):
+        self.refresh_calls.append(job["id"])
+        if self.refresh_hook is not None:
+            return self.refresh_hook(job)
+        return job
+
     def start_import_job(self, kol_id, paths, db_path=None):
         assert kol_id == "yt_blogger"
         assert Path(db_path).resolve() == self.db_path
@@ -230,6 +238,7 @@ def _install_fakes(monkeypatch, tmp_path, entries, *, failures=None):
     monkeypatch.setattr(daily, "active_job", imports.active_job)
     monkeypatch.setattr(daily, "find_jobs_for_paths", imports.find_jobs_for_paths)
     monkeypatch.setattr(daily, "load_job", imports.load_job)
+    monkeypatch.setattr(daily, "refresh_job", imports.refresh_job)
     monkeypatch.setattr(daily, "start_import_job", imports.start_import_job)
     return downloader, imports, seen_pages
 
@@ -649,16 +658,266 @@ def test_recovered_terminal_failure_is_consumed_before_next_retry_job(
     monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
 
     recovered = _run(settings, imports)
-    failed_record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    recovered_record = StateStore(settings).load().videos[VIDEO_IDS[0]]
     retried = _run(settings, imports)
     retried_record = StateStore(settings).load().videos[VIDEO_IDS[0]]
 
-    assert recovered.outcome == RunOutcome.RETRYABLE_FAILURE
-    assert failed_record.import_job_id == "job-1"
-    assert failed_record.consumed_import_job_ids == ("job-1",)
-    assert retried.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert recovered.outcome == RunOutcome.COMPLETED_WITH_ERRORS
+    assert recovered_record.import_job_id == "job-2"
+    assert recovered_record.final_status == VideoStatus.IMPORT_RUNNING
+    assert recovered_record.consumed_import_job_ids == ("job-1",)
+    assert retried.outcome == RunOutcome.IMPORT_RUNNING
     assert len(imports.start_calls) == 2
     assert retried_record.import_job_id == "job-2"
+
+
+def test_pending_import_retry_absent_from_playlist_skips_browser_and_redownload(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.FAILED,
+                import_job_id="failed-job",
+                retryable=True,
+                error="decoder exploded",
+                consumed_import_job_ids=("failed-job",),
+            )
+        },
+    )
+    downloader, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not start for an import-only retry"),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert downloader.download_calls == []
+    assert imports.start_calls == [(str(downloaded.resolve()),)]
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert record.import_job_id == "job-1"
+    assert record.final_status == VideoStatus.IMPORT_RUNNING
+    assert record.consumed_import_job_ids == ("failed-job",)
+
+
+def test_pending_import_retry_batches_other_persisted_downloads(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    retry_path = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    pending_path = tmp_path / f"{VIDEO_IDS[1]}.mp4"
+    retry_path.write_bytes(b"retry")
+    pending_path.write_bytes(b"pending")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[1],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=retry_path,
+                final_status=VideoStatus.FAILED,
+                import_job_id="failed-job",
+                retryable=True,
+                consumed_import_job_ids=("failed-job",),
+            ),
+            VIDEO_IDS[1]: _record(
+                VIDEO_IDS[1],
+                path=pending_path,
+                final_status=VideoStatus.DOWNLOADED,
+            ),
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not start for persisted imports"),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert len(imports.start_calls) == 1
+    assert set(imports.start_calls[0]) == {
+        str(retry_path.resolve()),
+        str(pending_path.resolve()),
+    }
+    state = StateStore(settings).load()
+    assert {record.import_job_id for record in state.videos.values()} == {"job-1"}
+
+
+def test_pending_import_retry_batches_newly_downloaded_path(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    retry_path = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    retry_path.write_bytes(b"retry")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[1],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=retry_path,
+                final_status=VideoStatus.FAILED,
+                import_job_id="failed-job",
+                retryable=True,
+                consumed_import_job_ids=("failed-job",),
+            ),
+            VIDEO_IDS[1]: _record(
+                VIDEO_IDS[1],
+                path=None,
+                download_status=VideoStatus.FAILED,
+                final_status=VideoStatus.FAILED,
+                retryable=True,
+                error="temporary download failure",
+            ),
+        },
+    )
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[1]),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert downloader.download_calls == [VIDEO_IDS[1]]
+    assert len(imports.start_calls) == 1
+    assert set(imports.start_calls[0]) == {
+        str(retry_path.resolve()),
+        str((tmp_path / "downloads" / f"{VIDEO_IDS[1]}.mp4").resolve()),
+    }
+
+
+def test_pending_import_retry_attaches_refreshed_matching_active_job(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.FAILED,
+                import_job_id="failed-job",
+                retryable=True,
+                consumed_import_job_ids=("failed-job",),
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    imports.job("replacement-job", [downloaded], status="running")
+    imports.active_value = imports.jobs["replacement-job"]
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not start for an import-only retry"),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.IMPORT_RUNNING
+    assert imports.refresh_calls
+    assert set(imports.refresh_calls) == {"replacement-job"}
+    assert imports.start_calls == []
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert record.import_job_id == "replacement-job"
+    assert record.final_status == VideoStatus.IMPORT_RUNNING
+
+
+def test_dead_path_matched_job_is_refreshed_failed_and_retried_same_run(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.DOWNLOADED,
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    dead_job = imports.job("dead-job", [downloaded], status="running")
+
+    def fail_dead_worker(job):
+        assert job is dead_job
+        job["status"] = "failed"
+        job["files"][0]["status"] = "failed"
+        job["files"][0]["error"] = "worker exited"
+        job["errors"] = ["worker exited"]
+        job["finished_at"] = "2026-08-18T01:00:00+00:00"
+        return job
+
+    imports.refresh_hook = fail_dead_worker
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.COMPLETED_WITH_ERRORS
+    assert imports.refresh_calls
+    assert set(imports.refresh_calls) == {"dead-job"}
+    assert imports.start_calls == [(str(downloaded.resolve()),)]
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert record.import_job_id == "job-1"
+    assert record.final_status == VideoStatus.IMPORT_RUNNING
+    assert record.consumed_import_job_ids == ("dead-job",)
+
+
+def test_nonretryable_import_failure_with_download_is_not_retried(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.FAILED,
+                import_job_id="failed-job",
+                retryable=False,
+                error="unsupported format",
+                consumed_import_job_ids=("failed-job",),
+            )
+        },
+    )
+    downloader, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.NO_NEW_VIDEO
+    assert downloader.download_calls == []
+    assert imports.start_calls == []
 
 
 def test_matching_active_job_attaches_subset_and_defers_unrelated_pending_paths(
@@ -862,10 +1121,13 @@ def test_terminal_import_maps_mixed_file_results_independently(
     assert successful.final_status == VideoStatus.COMPLETED
     assert successful.error is None
     assert successful.retryable is False
-    assert failed.final_status == VideoStatus.FAILED
-    assert failed.error == "decoder exploded"
-    assert failed.retryable is True
+    assert failed.final_status == VideoStatus.IMPORT_RUNNING
+    assert failed.error is None
+    assert failed.retryable is False
     assert failed.download_path == str(failed_path.resolve())
+    assert failed.import_job_id == "job-1"
+    assert failed.consumed_import_job_ids == ("mixed-job",)
+    assert imports.start_calls == [(str(failed_path.resolve()),)]
 
 
 def test_post_import_job_error_marks_successful_files_completed_with_errors(
