@@ -18,11 +18,14 @@ WATCH_LINK_SELECTOR = 'a[href*="/watch?v="]'
 MAIN_CONTENT_SELECTOR = "main, ytd-browse"
 YOUTUBE_ORIGIN = "https://www.youtube.com"
 _VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
+_GENERIC_PLAYLIST_TITLES = frozenset({"play", "play all", "播放全部"})
 
 
-class PlaylistAnchor(TypedDict):
+class PlaylistAnchor(TypedDict, total=False):
     href: str
     title: str
+    ariaLabel: str
+    text: str
 
 
 class PlaylistPage(Protocol):
@@ -85,24 +88,52 @@ def parse_playlist_anchors(
         video_id = parse_youtube_video_id(raw_href)
         if video_id is None:
             continue
-        raw_title = anchor.get("title", "")
-        title = raw_title.strip() if isinstance(raw_title, str) else ""
+        title = _playlist_anchor_title(anchor)
+        url = _absolute_watch_url(raw_href)
         existing_position = positions.get(video_id)
         if existing_position is not None:
             existing = entries[existing_position]
-            if not existing.title and title:
-                entries[existing_position] = replace(existing, title=title)
+            if _playlist_title_quality(title) > _playlist_title_quality(existing.title):
+                entries[existing_position] = replace(existing, title=title, url=url)
             continue
         positions[video_id] = len(entries)
         entries.append(
             PlaylistVideo(
                 video_id=video_id,
                 title=title,
-                url=_absolute_watch_url(raw_href),
+                url=url,
                 position=len(entries),
             )
         )
     return entries[:limit]
+
+
+def is_generic_playlist_title(title: object) -> bool:
+    """Return whether a playlist label is an empty or generic playback action."""
+    if not isinstance(title, str):
+        return True
+    normalized = " ".join(title.split()).casefold()
+    return not normalized or normalized in _GENERIC_PLAYLIST_TITLES
+
+
+def _playlist_anchor_title(anchor: Mapping[str, object]) -> str:
+    fallback = ""
+    for key in ("title", "ariaLabel", "aria-label", "text"):
+        raw_title = anchor.get(key)
+        title = raw_title.strip() if isinstance(raw_title, str) else ""
+        if not title:
+            continue
+        if not fallback:
+            fallback = title
+        if not is_generic_playlist_title(title):
+            return title
+    return fallback
+
+
+def _playlist_title_quality(title: str) -> int:
+    if not title.strip():
+        return 0
+    return 1 if is_generic_playlist_title(title) else 2
 
 
 def discover_playlist_videos(
@@ -130,7 +161,9 @@ def discover_playlist_videos(
         WATCH_LINK_SELECTOR,
         """elements => elements.map(element => ({
             href: element.getAttribute("href") || "",
-            title: (element.getAttribute("title") || element.textContent || "").trim()
+            title: (element.getAttribute("title") || "").trim(),
+            ariaLabel: (element.getAttribute("aria-label") || "").trim(),
+            text: (element.textContent || "").trim()
         }))""",
     )
     if not isinstance(anchors, list):
@@ -263,6 +296,7 @@ __all__ = [
     "WATCH_LINK_SELECTOR",
     "PlaylistAnchor",
     "discover_playlist_videos",
+    "is_generic_playlist_title",
     "parse_playlist_anchors",
     "parse_youtube_video_id",
     "select_playlist_videos",

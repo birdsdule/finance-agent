@@ -37,7 +37,11 @@ from . import (
     VideoStatus,
 )
 from .launch_handoff import LAUNCH_TOKEN_ENV, clear_matching_launch_marker
-from .playlist import discover_playlist_videos, select_playlist_videos
+from .playlist import (
+    discover_playlist_videos,
+    is_generic_playlist_title,
+    select_playlist_videos,
+)
 from .redaction import redact_credentials
 from .state import (
     AutomationStateError,
@@ -474,6 +478,8 @@ def _discover_and_download(
                 with suppress(Exception):
                     page.close()
             progress.discovered.extend(entry.video_id for entry in entries)
+            if not dry_run:
+                state = _refresh_discovered_video_metadata(store, state, entries)
             selected = select_playlist_videos(
                 entries,
                 state,
@@ -556,6 +562,49 @@ def _discover_and_download(
             (RunOutcome.CONFIGURATION_ERROR, RunStatus.FAILURE, False),
         )
     return entries, selected, None
+
+
+def _refresh_discovered_video_metadata(
+    store: StateStore,
+    state: AutomationState,
+    entries: list[PlaylistVideo],
+) -> AutomationState:
+    updates = {
+        entry.video_id: entry
+        for entry in entries
+        if (
+            (record := state.videos.get(entry.video_id)) is not None
+            and record.final_status
+            not in {VideoStatus.COMPLETED, VideoStatus.COMPLETED_WITH_ERRORS}
+            and is_generic_playlist_title(record.title)
+            and not is_generic_playlist_title(entry.title)
+        )
+    }
+    if not updates:
+        return state
+
+    def mutation(current_state: AutomationState) -> AutomationState:
+        videos = dict(current_state.videos)
+        changed = False
+        for video_id, entry in updates.items():
+            record = videos.get(video_id)
+            if (
+                record is None
+                or record.final_status
+                in {VideoStatus.COMPLETED, VideoStatus.COMPLETED_WITH_ERRORS}
+                or not is_generic_playlist_title(record.title)
+                or is_generic_playlist_title(entry.title)
+            ):
+                continue
+            videos[video_id] = replace(
+                record,
+                title=entry.title,
+                url=entry.url,
+            )
+            changed = True
+        return replace(current_state, videos=videos) if changed else current_state
+
+    return store.update(mutation)
 
 
 def _prepare_download(

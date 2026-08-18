@@ -77,9 +77,56 @@ def test_parse_rejects_non_watch_or_invalid_video_ids(url):
     assert parse_youtube_video_id(url) is None
 
 
+def test_anchor_parsing_replaces_generic_first_duplicate_with_real_metadata():
+    anchors = [
+        {"href": "/watch?v=AAAAAAAAAAA&list=PL123", "title": "PLAY ALL"},
+        {"href": "/watch?v=AAAAAAAAAAA&index=1", "title": "Newest update"},
+    ]
+
+    entries = parse_playlist_anchors(anchors, limit=10)
+
+    assert len(entries) == 1
+    assert entries[0].title == "Newest update"
+    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&index=1"
+    assert entries[0].position == 0
+
+
+def test_anchor_parsing_keeps_real_first_metadata_over_generic_or_shorter_duplicates():
+    anchors = [
+        {
+            "href": "/watch?v=AAAAAAAAAAA&list=PL123",
+            "title": "A complete daily market update",
+        },
+        {"href": "/watch?v=AAAAAAAAAAA&index=1", "title": "play"},
+        {"href": "/watch?v=AAAAAAAAAAA&index=2", "title": "Short"},
+    ]
+
+    entries = parse_playlist_anchors(anchors, limit=10)
+
+    assert len(entries) == 1
+    assert entries[0].title == "A complete daily market update"
+    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&list=PL123"
+    assert entries[0].position == 0
+
+
+def test_anchor_parsing_keeps_best_available_generic_fallback():
+    anchors = [
+        {"href": "/watch?v=AAAAAAAAAAA&list=PL123", "title": " \t "},
+        {"href": "/watch?v=AAAAAAAAAAA&index=1", "title": "播放全部"},
+        {"href": "/watch?v=AAAAAAAAAAA&index=2", "title": "Play all"},
+    ]
+
+    entries = parse_playlist_anchors(anchors, limit=10)
+
+    assert len(entries) == 1
+    assert entries[0].title == "播放全部"
+    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&index=1"
+    assert entries[0].position == 0
+
+
 def test_anchor_parsing_deduplicates_preserves_order_and_caps_unique_entries():
     anchors = [
-        {"href": "/watch?v=AAAAAAAAAAA&list=PL123", "title": ""},
+        {"href": "/watch?v=AAAAAAAAAAA&list=PL123", "title": "Play all"},
         {"href": "/watch?v=AAAAAAAAAAA&index=1", "title": "Newest"},
         {
             "href": "https://www.youtube.com/watch?v=BBBBBBBBBBB&list=PL123",
@@ -94,7 +141,22 @@ def test_anchor_parsing_deduplicates_preserves_order_and_caps_unique_entries():
     assert [entry.video_id for entry in entries] == ["AAAAAAAAAAA", "BBBBBBBBBBB"]
     assert [entry.title for entry in entries] == ["Newest", "Second"]
     assert [entry.position for entry in entries] == [0, 1]
-    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&list=PL123"
+    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&index=1"
+
+
+def test_anchor_title_prefers_meaningful_aria_label_over_generic_title_attribute():
+    anchors = [
+        {
+            "href": "/watch?v=AAAAAAAAAAA",
+            "title": "Play All",
+            "ariaLabel": "Meaningful video title",
+            "text": "Play",
+        }
+    ]
+
+    entries = parse_playlist_anchors(anchors, limit=10)
+
+    assert entries[0].title == "Meaningful video title"
 
 
 class FakePage:
@@ -113,6 +175,8 @@ class FakePage:
     def eval_on_selector_all(self, selector, expression):
         self.extract_selector = selector
         assert "getAttribute" in expression
+        assert 'getAttribute("aria-label")' in expression
+        assert "textContent" in expression
         return self.anchors
 
 

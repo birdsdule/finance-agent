@@ -777,6 +777,63 @@ def test_format_unavailable_persists_dedicated_nonretryable_status(
     assert downloader.download_calls == [VIDEO_IDS[0]]
 
 
+@pytest.mark.parametrize(
+    ("download_status", "final_status", "error"),
+    [
+        (VideoStatus.DISCOVERED, VideoStatus.DISCOVERED, None),
+        (VideoStatus.FAILED, VideoStatus.FAILED, "previous download failed"),
+    ],
+)
+def test_discovery_refreshes_generic_record_metadata_without_resetting_status(
+    monkeypatch,
+    tmp_path,
+    download_status,
+    final_status,
+    error,
+):
+    settings = _settings(tmp_path)
+    original = replace(
+        _record(
+            VIDEO_IDS[0],
+            download_status=download_status,
+            final_status=final_status,
+            retryable=False,
+            error=error,
+        ),
+        title="Play all",
+        url=f"https://www.youtube.com/watch?v={VIDEO_IDS[0]}&list=PL123",
+        attempt_count=2,
+        updated_at="2026-08-18T00:30:00+00:00",
+    )
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={VIDEO_IDS[0]: original},
+    )
+    meaningful = PlaylistVideo(
+        video_id=VIDEO_IDS[0],
+        title="Meaningful daily market update",
+        url=f"https://www.youtube.com/watch?v={VIDEO_IDS[0]}&index=1",
+        position=0,
+    )
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        [meaningful],
+    )
+
+    result = _run(settings, imports)
+
+    refreshed = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert result.outcome == RunOutcome.NO_NEW_VIDEO
+    assert downloader.download_calls == []
+    assert refreshed == replace(
+        original,
+        title=meaningful.title,
+        url=meaningful.url,
+    )
+
+
 def test_first_run_configuration_failure_keeps_newest_only_bootstrap_on_retry(
     monkeypatch,
     tmp_path,
