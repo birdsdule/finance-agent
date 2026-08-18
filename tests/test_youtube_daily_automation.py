@@ -505,6 +505,7 @@ def test_browser_close_failure_leaves_download_for_prebrowser_import(
     assert retained.final_status == VideoStatus.DOWNLOADED
     assert retained.download_path and Path(retained.download_path).is_file()
     assert imports.start_calls == []
+    assert StateStore(settings).load().last_known_video_id == VIDEO_IDS[0]
 
     downloader.exit_error = None
     monkeypatch.setattr(
@@ -518,6 +519,25 @@ def test_browser_close_failure_leaves_download_for_prebrowser_import(
     assert recovered.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
     assert imports.start_calls == [(str(Path(retained.download_path).resolve()),)]
     assert StateStore(settings).load().videos[VIDEO_IDS[0]].import_attempts == 1
+
+    imports.jobs["job-1"]["status"] = "completed"
+    imports.jobs["job-1"]["files"][0]["status"] = "imported"
+    imports.jobs["job-1"]["finished_at"] = "2026-08-18T01:00:00+00:00"
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: downloader,
+    )
+
+    settled = _run(settings, imports)
+
+    state = StateStore(settings).load()
+    assert settled.outcome == RunOutcome.NO_NEW_VIDEO
+    assert state.last_known_video_id == VIDEO_IDS[0]
+    assert state.videos[VIDEO_IDS[0]].final_status == VideoStatus.COMPLETED
+    assert state.videos[VIDEO_IDS[0]].import_attempts == 1
+    assert downloader.download_calls == [VIDEO_IDS[0]]
+    assert len(imports.start_calls) == 1
 
 
 def test_mixed_download_failure_continues_and_imports_successes(monkeypatch, tmp_path):
@@ -910,6 +930,53 @@ def test_failed_imports_stop_at_limit_then_discovery_processes_new_video(
     assert state.videos[VIDEO_IDS[1]].import_attempts == 1
 
 
+def test_import_launch_errors_exhaust_limit_then_discovery_processes_new_video(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path, import_retry_limit=3)
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    imports.start_error = RuntimeError("import launch failed")
+
+    first = _run(settings, imports)
+    second = _run(settings, imports)
+    third = _run(settings, imports)
+
+    exhausted = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert first.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert first.retryable is True
+    assert second.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert second.retryable is True
+    assert third.outcome == RunOutcome.COMPLETED_WITH_ERRORS
+    assert third.retryable is False
+    assert exhausted.final_status == VideoStatus.FAILED
+    assert exhausted.import_attempts == 3
+    assert exhausted.retryable is False
+    assert "Import retry limit exhausted after 3 attempts." in exhausted.error
+    assert len(imports.start_calls) == 3
+
+    async def discover_new_video(page, settings):
+        return _entries(VIDEO_IDS[1], VIDEO_IDS[0])
+
+    monkeypatch.setattr(daily, "discover_playlist_videos", discover_new_video)
+    imports.start_error = None
+
+    discovered = _run(settings, imports)
+
+    state = StateStore(settings).load()
+    assert discovered.selected_video_ids == (VIDEO_IDS[1],)
+    assert discovered.downloaded_video_ids == (VIDEO_IDS[1],)
+    assert downloader.download_calls == [VIDEO_IDS[0], VIDEO_IDS[1]]
+    assert len(imports.start_calls) == 4
+    assert [Path(path).stem for path in imports.start_calls[-1]] == [VIDEO_IDS[1]]
+    assert state.videos[VIDEO_IDS[0]].import_attempts == 3
+    assert state.videos[VIDEO_IDS[1]].import_attempts == 1
+
+
 def test_consumed_import_job_ids_keep_only_most_recent_entries(tmp_path):
     settings = _settings(tmp_path)
     downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
@@ -1092,6 +1159,121 @@ def test_pending_import_retry_attaches_refreshed_matching_active_job(
     assert record.final_status == VideoStatus.IMPORT_RUNNING
 
 
+def test_transient_sync_error_does_not_consume_unconfirmed_active_job(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.IMPORT_RUNNING,
+                import_job_id="active-job",
+                import_attempts=1,
+                consumed_import_job_ids=("confirmed-terminal-job",),
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    active = imports.job("active-job", [downloaded], status="running")
+    imports.active_value = active
+    load_calls = []
+
+    def transient_load(job_id):
+        load_calls.append(job_id)
+        if len(load_calls) == 1:
+            raise RuntimeError("temporary import state read failure")
+        return imports.load_job(job_id)
+
+    monkeypatch.setattr(daily, "load_job", transient_load)
+
+    transient = _run(settings, imports)
+
+    running = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert transient.outcome == RunOutcome.IMPORT_RUNNING
+    assert transient.retryable is True
+    assert "temporary import state read failure" in transient.errors
+    assert running.final_status == VideoStatus.IMPORT_RUNNING
+    assert running.import_job_id == "active-job"
+    assert running.consumed_import_job_ids == ("confirmed-terminal-job",)
+    assert imports.start_calls == []
+
+    active["status"] = "completed"
+    active["files"][0]["status"] = "imported"
+    active["finished_at"] = "2026-08-18T01:00:00+00:00"
+    imports.active_value = None
+
+    completed = _run(settings, imports)
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert completed.outcome == RunOutcome.NO_NEW_VIDEO
+    assert record.final_status == VideoStatus.COMPLETED
+    assert record.import_job_id == "active-job"
+    assert record.consumed_import_job_ids == ("confirmed-terminal-job",)
+    assert load_calls == ["active-job", "active-job"]
+
+
+def test_authoritative_active_reattach_clears_consumed_marker_before_final_sync(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    previous_jobs = tuple(
+        f"terminal-job-{index}" for index in range(MAX_CONSUMED_IMPORT_JOB_IDS - 1)
+    )
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.FAILED,
+                import_job_id="active-job",
+                import_attempts=1,
+                retryable=True,
+                consumed_import_job_ids=(*previous_jobs, "active-job"),
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    active = imports.job("active-job", [downloaded], status="running")
+    imports.active_value = active
+
+    reattached = _run(settings, imports)
+
+    running = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert reattached.outcome == RunOutcome.IMPORT_RUNNING
+    assert running.final_status == VideoStatus.IMPORT_RUNNING
+    assert running.import_job_id == "active-job"
+    assert running.import_attempts == 1
+    assert running.consumed_import_job_ids == previous_jobs
+    assert len(running.consumed_import_job_ids) < MAX_CONSUMED_IMPORT_JOB_IDS
+    assert imports.start_calls == []
+
+    active["status"] = "completed"
+    active["files"][0]["status"] = "imported"
+    active["finished_at"] = "2026-08-18T01:00:00+00:00"
+    imports.active_value = None
+
+    completed = _run(settings, imports)
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert completed.outcome == RunOutcome.NO_NEW_VIDEO
+    assert record.final_status == VideoStatus.COMPLETED
+    assert record.import_job_id == "active-job"
+    assert record.consumed_import_job_ids == previous_jobs
+    assert imports.start_calls == []
+
+
 def test_dead_path_matched_job_is_refreshed_failed_and_retried_same_run(
     monkeypatch,
     tmp_path,
@@ -1253,13 +1435,14 @@ def test_import_start_failure_retains_files_and_next_run_reuses_them(
     assert retained.download_status == VideoStatus.DOWNLOADED
     assert retained.final_status == VideoStatus.DOWNLOADED
     assert retained.retryable is True
+    assert retained.import_attempts == 1
     assert retained.download_path and Path(retained.download_path).is_file()
     assert second.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
     assert downloader.download_calls == [VIDEO_IDS[0]]
     assert len(imports.start_calls) == 2
     completed = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert completed.attempt_count == 1
-    assert completed.import_attempts == 1
+    assert completed.import_attempts == 2
 
 
 @pytest.mark.parametrize(
