@@ -505,6 +505,27 @@ def test_status_parses_locale_independent_json_and_uses_task_name_environment(
     assert kwargs["check"] is False
 
 
+def test_status_maps_task_has_not_run_result_to_empty_history(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(scheduler.sys, "platform", "win32")
+    payload = {
+        "Installed": True,
+        "Enabled": True,
+        "State": "Ready",
+        "NextRunTime": "2026-08-19T10:00:00",
+        "LastRunTime": "1999-11-30T00:00:00",
+        "LastResult": 0x00041303,
+    }
+
+    status = scheduler.get_scheduled_task_status(
+        settings,
+        runner=lambda *args, **kwargs: _completed(stdout=json.dumps(payload)),
+    )
+
+    assert status.last_run_time is None
+    assert status.last_result is None
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

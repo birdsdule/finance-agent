@@ -23,6 +23,7 @@ TASK_EXECUTION_TIME_LIMIT = "PT2H"
 SCHEDULER_COMMAND_TIMEOUT_SECONDS = 60
 _TASK_NAME_ENV = "DKOL_SCHEDULER_TASK_NAME"
 _MAX_COMMAND_OUTPUT = 4_000
+_SCHED_S_TASK_HAS_NOT_RUN = 0x00041303
 
 Runner = Callable[..., Any]
 
@@ -527,13 +528,14 @@ def _parse_status(raw_output: object) -> ScheduledTaskStatus:
     if last_result is not None and type(last_result) is not int:
         raise SchedulerError("Task Scheduler returned invalid status data.")
 
+    never_run = last_result == _SCHED_S_TASK_HAS_NOT_RUN
     return ScheduledTaskStatus(
         installed=True,
         enabled=enabled,
         state=state,
         next_run_time=_status_datetime(payload.get("NextRunTime")),
-        last_run_time=_status_datetime(payload.get("LastRunTime")),
-        last_result=last_result,
+        last_run_time=None if never_run else _status_datetime(payload.get("LastRunTime")),
+        last_result=None if never_run else last_result,
     )
 
 
