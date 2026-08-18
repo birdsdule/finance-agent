@@ -1,4 +1,3 @@
-import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -105,13 +104,13 @@ class FakePage:
         self.wait_calls = []
         self.extract_selector = None
 
-    async def goto(self, url, **kwargs):
+    def goto(self, url, **kwargs):
         self.goto_call = (url, kwargs)
 
-    async def wait_for_selector(self, selector, **kwargs):
+    def wait_for_selector(self, selector, **kwargs):
         self.wait_calls.append((selector, kwargs))
 
-    async def eval_on_selector_all(self, selector, expression):
+    def eval_on_selector_all(self, selector, expression):
         self.extract_selector = selector
         assert "getAttribute" in expression
         return self.anchors
@@ -136,7 +135,7 @@ def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
         ]
     )
 
-    entries = asyncio.run(discover_playlist_videos(page, settings))
+    entries = discover_playlist_videos(page, settings)
 
     assert page.goto_call[0] == settings.playlist_url
     assert page.goto_call[1]["wait_until"] == "domcontentloaded"

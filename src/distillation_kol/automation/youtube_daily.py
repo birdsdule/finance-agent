@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import os
 import re
 import uuid
@@ -154,26 +152,6 @@ class _RunProgress:
     errors: list[str]
     retryable: bool = False
     import_job_id: str | None = None
-
-
-class _AsyncPlaylistPage:
-    """Adapt the downloader's sync Playwright page to Task-2's async protocol."""
-
-    def __init__(self, page: Any) -> None:
-        self._page = page
-
-    async def goto(self, url: str, **kwargs: object) -> object:
-        return self._page.goto(url, **kwargs)
-
-    async def wait_for_selector(self, selector: str, **kwargs: object) -> object:
-        return self._page.wait_for_selector(selector, **kwargs)
-
-    async def eval_on_selector_all(
-        self,
-        selector: str,
-        expression: str,
-    ) -> object:
-        return self._page.eval_on_selector_all(selector, expression)
 
 
 def run_youtube_daily(
@@ -491,7 +469,7 @@ def _discover_and_download(
                 )
             page = downloader.context.new_page()
             try:
-                entries = _discover(page, settings)
+                entries = discover_playlist_videos(page, settings)
             finally:
                 with suppress(Exception):
                     page.close()
@@ -578,16 +556,6 @@ def _discover_and_download(
             (RunOutcome.CONFIGURATION_ERROR, RunStatus.FAILURE, False),
         )
     return entries, selected, None
-
-
-def _discover(
-    page: Any,
-    settings: config.AutomationSettings,
-) -> list[PlaylistVideo]:
-    result = discover_playlist_videos(_AsyncPlaylistPage(page), settings)
-    if inspect.isawaitable(result):
-        return list(asyncio.run(result))
-    return list(result)
 
 
 def _prepare_download(

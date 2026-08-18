@@ -26,11 +26,11 @@ class PlaylistAnchor(TypedDict):
 
 
 class PlaylistPage(Protocol):
-    async def goto(self, url: str, **kwargs: object) -> object: ...
+    def goto(self, url: str, **kwargs: object) -> object: ...
 
-    async def wait_for_selector(self, selector: str, **kwargs: object) -> object: ...
+    def wait_for_selector(self, selector: str, **kwargs: object) -> object: ...
 
-    async def eval_on_selector_all(
+    def eval_on_selector_all(
         self,
         selector: str,
         expression: str,
@@ -105,28 +105,28 @@ def parse_playlist_anchors(
     return entries[:limit]
 
 
-async def discover_playlist_videos(
+def discover_playlist_videos(
     page: PlaylistPage,
     settings: config.AutomationSettings | None = None,
 ) -> list[PlaylistVideo]:
     """Open the configured playlist and extract its newest entries."""
     resolved = config.load_automation_settings() if settings is None else settings
-    await page.goto(
+    page.goto(
         resolved.playlist_url,
         wait_until="domcontentloaded",
         timeout=resolved.page_wait_seconds * 1000,
     )
-    await page.wait_for_selector(
+    page.wait_for_selector(
         MAIN_CONTENT_SELECTOR,
         state="attached",
         timeout=resolved.selector_wait_seconds * 1000,
     )
-    await page.wait_for_selector(
+    page.wait_for_selector(
         WATCH_LINK_SELECTOR,
         state="attached",
         timeout=resolved.selector_wait_seconds * 1000,
     )
-    anchors = await page.eval_on_selector_all(
+    anchors = page.eval_on_selector_all(
         WATCH_LINK_SELECTOR,
         """elements => elements.map(element => ({
             href: element.getAttribute("href") || "",

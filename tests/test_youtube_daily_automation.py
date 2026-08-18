@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import json
 import os
 import uuid
+import warnings
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -243,8 +246,8 @@ def _install_fakes(monkeypatch, tmp_path, entries, *, failures=None):
     imports = FakeImports(tmp_path / "dkol.db")
     seen_pages = []
 
-    async def discover(page, settings):
-        seen_pages.append(page._page)
+    def discover(page, settings):
+        seen_pages.append(page)
         return list(entries)
 
     monkeypatch.setattr(
@@ -447,6 +450,84 @@ def test_run_log_and_marker_exist_before_browser_work(monkeypatch, tmp_path):
     _assert_single_run_artifacts(settings, result)
 
 
+def test_dry_run_discovers_sync_page_inside_running_event_loop(monkeypatch, tmp_path):
+    settings = _settings(tmp_path)
+
+    class SyncPlaylistPage(FakePage):
+        def __init__(self):
+            super().__init__()
+            self.goto_call = None
+            self.wait_calls = []
+
+        def goto(self, url, **kwargs):
+            assert asyncio.get_running_loop().is_running()
+            self.goto_call = (url, kwargs)
+
+        def wait_for_selector(self, selector, **kwargs):
+            assert asyncio.get_running_loop().is_running()
+            self.wait_calls.append((selector, kwargs))
+
+        def eval_on_selector_all(self, selector, expression):
+            assert asyncio.get_running_loop().is_running()
+            return [
+                {"href": f"/watch?v={VIDEO_IDS[0]}", "title": "Newest"},
+                {"href": f"/watch?v={VIDEO_IDS[1]}", "title": "Second"},
+            ]
+
+    page = SyncPlaylistPage()
+    downloader = FakeDownloader(tmp_path / "downloads")
+    downloader.context.new_page = lambda: page
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: downloader,
+    )
+
+    def fail_asyncio_run(coroutine):
+        coroutine.close()
+        raise AssertionError("production discovery must not call asyncio.run")
+
+    monkeypatch.setattr(asyncio, "run", fail_asyncio_run)
+    loop = asyncio.new_event_loop()
+    results = []
+    errors = []
+
+    def invoke_dry_run():
+        try:
+            assert asyncio.get_running_loop() is loop
+            results.append(
+                daily.run_youtube_daily(
+                    dry_run=True,
+                    settings=settings,
+                    db_path=tmp_path / "dkol.db",
+                )
+            )
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            loop.stop()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loop.call_soon(invoke_dry_run)
+        loop.run_forever()
+        loop.close()
+        gc.collect()
+
+    assert errors == []
+    assert len(results) == 1
+    assert results[0].outcome == RunOutcome.DRY_RUN
+    assert results[0].discovered_video_ids == VIDEO_IDS[:2]
+    assert page.goto_call[0] == settings.playlist_url
+    assert page.closed is True
+    assert not [
+        warning
+        for warning in caught
+        if issubclass(warning.category, RuntimeWarning)
+        and "never awaited" in str(warning.message)
+    ]
+
+
 def test_completed_first_run_then_same_playlist_is_no_new(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(
@@ -477,7 +558,7 @@ def test_five_video_backlog_is_processed_oldest_first_across_runs(
     imports.quick_status = "completed"
     _run(settings, imports)
 
-    async def backlog(page, settings):
+    def backlog(page, settings):
         return _entries(*reversed(VIDEO_IDS), BASE)
 
     monkeypatch.setattr(daily, "discover_playlist_videos", backlog)
@@ -541,7 +622,7 @@ def test_plain_downloaded_record_imports_before_failing_browser_factory(
     _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
     discovery_calls = []
 
-    async def fail_discovery(page, settings):
+    def fail_discovery(page, settings):
         discovery_calls.append(page)
         raise AssertionError("discovery must not run")
 
@@ -1069,7 +1150,7 @@ def test_failed_imports_stop_at_limit_then_discovery_processes_new_video(
     assert len(imports.start_calls) == 3
     assert all(Path(call[0]).stem == VIDEO_IDS[0] for call in imports.start_calls)
 
-    async def discover_new_video(page, settings):
+    def discover_new_video(page, settings):
         return _entries(VIDEO_IDS[1], VIDEO_IDS[0])
 
     monkeypatch.setattr(daily, "discover_playlist_videos", discover_new_video)
@@ -1116,7 +1197,7 @@ def test_import_launch_errors_exhaust_limit_then_discovery_processes_new_video(
     assert "Import retry limit exhausted after 3 attempts." in exhausted.error
     assert len(imports.start_calls) == 3
 
-    async def discover_new_video(page, settings):
+    def discover_new_video(page, settings):
         return _entries(VIDEO_IDS[1], VIDEO_IDS[0])
 
     monkeypatch.setattr(daily, "discover_playlist_videos", discover_new_video)
@@ -1781,7 +1862,7 @@ def test_playlist_configuration_error_is_nonretryable(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
 
-    async def fail_discovery(page, settings):
+    def fail_discovery(page, settings):
         raise DownloaderConfigError("browser_profile", "profile unavailable")
 
     monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
@@ -1797,7 +1878,7 @@ def test_transient_discovery_failure_is_explicit_and_retryable(monkeypatch, tmp_
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
 
-    async def fail_discovery(page, settings):
+    def fail_discovery(page, settings):
         raise RuntimeError("navigation timed out token=secret")
 
     monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
@@ -1849,7 +1930,7 @@ def test_run_record_error_redaction_removes_headers_assignments_and_signed_queri
         "&X-Amz-Security-Token=signed-session-secret"
     )
 
-    async def fail_discovery(page, settings):
+    def fail_discovery(page, settings):
         raise RuntimeError(message)
 
     monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
@@ -1897,7 +1978,7 @@ def test_run_error_redacts_quoted_keys_and_full_authorization_credentials(
         "Authorization: CustomScheme custom-secret"
     )
 
-    async def fail_discovery(page, settings):
+    def fail_discovery(page, settings):
         raise RuntimeError(message)
 
     monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
@@ -2058,12 +2139,12 @@ def test_every_owned_early_exit_writes_one_run_record_and_bounded_log(
     elif scenario == "success":
         imports.quick_status = "completed"
     elif scenario == "browser_configuration":
-        async def fail_configuration(page, settings):
+        def fail_configuration(page, settings):
             raise DownloaderConfigError("extension_missing", "extension unavailable")
 
         monkeypatch.setattr(daily, "discover_playlist_videos", fail_configuration)
     elif scenario == "discovery_error":
-        async def fail_discovery(page, settings):
+        def fail_discovery(page, settings):
             raise RuntimeError("navigation failed token=secret")
 
         monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
