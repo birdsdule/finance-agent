@@ -43,8 +43,11 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{number}" for number in range(1, 10)),
 }
 _SENSITIVE_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|cookie|sig|signature|token)"
+    r"(?i)\b(api[_-]?key|authorization|sig|signature|token)"
     r"\s*[:=]\s*[^,\s;&]+"
+)
+_COOKIE_PATTERN = re.compile(
+    r"(?im)\b(?P<name>set-cookie|cookie)(?P<separator>\s*[:=]\s*)[^\r\n]*"
 )
 _BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _URL_PATTERN = re.compile(r"https?://[^\s<>'\"]+")
@@ -397,7 +400,7 @@ def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
         if link is not None:
             return selector, link
     raise DownloaderConfigError(
-        "extension_incompatible",
+        "format_unavailable",
         "The Video downloader extension did not offer progressive MP4/AAC itag 18 "
         "at #ytdl_link_18 or fallback itag 22 at #ytdl_link_22. The extension selectors "
         "or formats have changed; install a compatible extension version or update the "
@@ -439,27 +442,37 @@ def write_download_diagnostic(
         except Exception as exc:
             screenshot_error = f"\nScreenshot error: {type(exc).__name__}: {exc}"
 
-    current_url = _safe_page_url(page)
-    excerpt_chars = max(max_text_chars // 2, 1)
-    dom_summary = _bounded_page_dom(page, excerpt_chars)
-    body_text = _bounded_page_text(page, excerpt_chars)
-    header = (
+    context = _redact_sensitive_text(
         f"Timestamp: {timestamp.isoformat()}\n"
         f"Video ID: {safe_video_id}\n"
         f"Edge version: {edge_version or 'unknown'}\n"
         f"Extension version: {extension_version or 'unknown'}\n"
-        f"Current URL: {current_url}\n"
-        f"Error: {type(error).__name__}: {error}"
-        f"{screenshot_error}\n"
+        f"Current URL: {_safe_page_url(page)}"
     )
-    details = (
-        f"{header}"
-        "Bounded DOM structure excerpt:\n"
-        f"{dom_summary}\n"
-        "Visible page text excerpt:\n"
-        f"{body_text}"
+    error_summary = _redact_sensitive_text(
+        f"{type(error).__name__}: {error}{screenshot_error}"
     )
-    redacted = _redact_sensitive_text(details)[:max_text_chars]
+    dom_summary = _bounded_page_dom(page, max_text_chars)
+    body_text = _redact_sensitive_text(_bounded_page_text(page, max_text_chars))
+    section_budgets = [
+        max_text_chars * 32 // 100,
+        max_text_chars * 13 // 100,
+        max_text_chars * 40 // 100,
+    ]
+    section_budgets.append(max_text_chars - sum(section_budgets))
+    redacted = "".join(
+        _bounded_diagnostic_section(label, value, budget)
+        for (label, value), budget in zip(
+            (
+                ("Download context", context),
+                ("Error", error_summary),
+                ("Bounded DOM structure excerpt", dom_summary),
+                ("Visible page text excerpt", body_text),
+            ),
+            section_budgets,
+            strict=True,
+        )
+    )
     text_path = base.with_suffix(".txt")
     text_path.write_text(redacted, encoding="utf-8")
     return DownloadDiagnostic(
@@ -1344,9 +1357,11 @@ def _validate_completed_download(
             f"{download_dir}: {exc}",
         ) from exc
     except OSError as exc:
-        raise DownloaderRetryableError(
-            "download_incomplete",
-            f"Cannot validate downloaded source {source} for {video.video_id}: {exc}",
+        raise DownloaderConfigError(
+            "download_directory_unwritable",
+            f"The completed MP4 source {source} cannot be inspected for finalization. "
+            "Verify the source and destination filesystems are available and grant the "
+            f"automation account read, rename, and delete permission in {download_dir}: {exc}",
         ) from exc
 
 
@@ -1415,8 +1430,32 @@ def _bounded_page_dom(page: Any | None, limit: int) -> str:
     return "\n".join(fragments)[:limit] or "unavailable"
 
 
+def _bounded_diagnostic_section(label: str, value: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    prefix = f"{label}:\n"
+    if len(prefix) >= limit:
+        return prefix[:limit]
+    content_limit = limit - len(prefix) - 1
+    if content_limit <= 0:
+        return prefix
+    if len(value) > content_limit:
+        marker = "..."
+        if content_limit <= len(marker):
+            value = value[:content_limit]
+        else:
+            value = f"{value[: content_limit - len(marker)]}{marker}"
+    return f"{prefix}{value}\n"
+
+
 def _redact_sensitive_text(value: str) -> str:
     redacted = _BEARER_PATTERN.sub("Bearer <redacted>", value)
+    redacted = _COOKIE_PATTERN.sub(
+        lambda match: (
+            f"{match.group('name')}{match.group('separator')}<redacted>"
+        ),
+        redacted,
+    )
     redacted = _SENSITIVE_ASSIGNMENT_PATTERN.sub(
         lambda match: f"{match.group(1)}=<redacted>",
         redacted,

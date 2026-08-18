@@ -295,7 +295,7 @@ def test_format_selection_missing_is_non_retryable_extension_incompatibility():
     with pytest.raises(DownloaderConfigError) as exc_info:
         select_download_format(page, timeout_ms=7_000)
 
-    assert exc_info.value.code == "extension_incompatible"
+    assert exc_info.value.code == "format_unavailable"
     assert exc_info.value.retryable is False
     assert "itag 18" in str(exc_info.value)
     assert "selectors" in str(exc_info.value)
@@ -437,7 +437,9 @@ def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
 class DiagnosticBody:
     def inner_text(self, **kwargs):
         return (
-            "api_key=super-secret Cookie: session=secret "
+            "api_key=super-secret\n"
+            "Cookie: session=session-secret; csrf=csrf-secret; preferences=prefs-secret\n"
+            "Set-Cookie: refresh=refresh-secret; Path=/; HttpOnly\n"
             "https://r1.googlevideo.com/videoplayback?signature=signed-value&token=abc "
             + "x" * 2_000
         )
@@ -481,15 +483,40 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     assert f"https://www.youtube.com/watch?v={VIDEO_ID}" in text
     assert "super-secret" not in text
     assert "bearer-secret" not in text
+    assert "session-secret" not in text
+    assert "csrf-secret" not in text
+    assert "prefs-secret" not in text
+    assert "refresh-secret" not in text
     assert "signed-value" not in text
     assert "query-secret" not in text
     assert "dom-secret" not in text
     assert "dom-token" not in text
     assert "googlevideo.com/videoplayback?" not in text
+    assert "Cookie: <redacted>" in text
+    assert "Set-Cookie: <redacted>" in text
     assert 'id="ytdl_link_18"' in text
     assert 'id="download-panel"' in text
     assert "Bounded DOM structure excerpt:" in text
     assert "<redacted>" in text
+
+
+def test_diagnostic_long_error_cannot_displace_dom_structure(tmp_path):
+    artifacts = write_download_diagnostic(
+        DiagnosticPage(),
+        diagnostics_dir=tmp_path,
+        video_id=VIDEO_ID,
+        error=RuntimeError("very-long-error-" * 2_000),
+        edge_version="Microsoft Edge 140.0",
+        extension_version="0.9.1",
+        max_text_chars=700,
+    )
+
+    text = artifacts.text_path.read_text(encoding="utf-8")
+    assert len(text) <= 700
+    assert "Bounded DOM structure excerpt:" in text
+    assert 'id="ytdl_link_18"' in text
+    assert 'id="download-panel"' in text
+    assert "very-long-error-" * 20 not in text
 
 
 class FakePlaywrightManager:
@@ -1080,7 +1107,7 @@ def test_downloader_format_failure_writes_diagnostics(tmp_path):
         with pytest.raises(DownloaderConfigError) as exc_info:
             downloader.download(_video())
 
-    assert exc_info.value.code == "extension_incompatible"
+    assert exc_info.value.code == "format_unavailable"
     assert exc_info.value.retryable is False
     diagnostics = list(settings.diagnostics_dir.glob(f"*_{VIDEO_ID}_download.*"))
     assert {path.suffix for path in diagnostics} == {".png", ".txt"}
@@ -1138,6 +1165,35 @@ def test_finalize_move_errors_are_non_retryable_filesystem_errors(
     assert str(source) in str(exc_info.value)
     assert str(target) in str(exc_info.value)
     assert source.is_file()
+
+
+def test_finalize_source_stat_oserror_is_non_retryable_filesystem_error(
+    tmp_path,
+    monkeypatch,
+):
+    source = tmp_path / "extension-output.mp4"
+    source.write_bytes(b"x" * 30)
+    original_stat = type(source).stat
+
+    def fail_source_stat(path, *args, **kwargs):
+        if path == source:
+            raise OSError(5, "device I/O error")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "stat", fail_source_stat)
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module._atomic_finalize_download(
+            source,
+            tmp_path,
+            _video(),
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "download_directory_unwritable"
+    assert exc_info.value.retryable is False
+    assert str(source) in str(exc_info.value)
+    assert "finalization" in str(exc_info.value)
 
 
 def test_persistent_finalize_collision_is_non_retryable_filesystem_error(
