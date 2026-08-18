@@ -126,9 +126,13 @@ context 启动后、任何播放列表或视频页导航前，下载器先检查
 `chrome-extension://<configured-extension-id>/...` 才视为加载成功；在 selector timeout 内未出现
 时，必须先关闭 context，再抛出不可重试 `extension_not_loaded`。
 
-播放列表是公开内容，因此自动化配置默认不登录 YouTube，也不读取 Default 配置中的 Cookies、
-历史记录或凭据。若未来公开访问被 YouTube 拦截，再单独设计登录配置，不在第一版复制用户浏览器
-数据。
+本机真实验收已观察到 YouTube 可见 bot gate：
+`Sign in to confirm you’re not a bot`。因此首次自动运行前需要执行一次
+`dkol automate setup-browser --timeout-minutes N`，在可见的独立 Chromium profile 中完成登录或
+bot challenge。命令发现播放列表最新视频并打开 watch page，只用
+`page.wait_for_timeout()` 等待 gate 消失且扩展出现至少一个带 `href`/`download` 的
+`a[id^="ytdl_link_"]`；它不点击下载、不复制 Cookie，也不写自动化日志。登录状态仅由 Chromium
+保留在该独立 profile 中，自动化仍不读取 Default profile 的 Cookies、历史记录或凭据。
 
 ## 播放列表发现
 
@@ -159,7 +163,9 @@ context 启动后、任何播放列表或视频页导航前，下载器先检查
 3. 点击 `#ytdl_btn` 展开格式列表；
 4. 优先选择 `#ytdl_link_18`；
 5. 不存在时选择 `#ytdl_link_22`；
-6. 两者均不存在时记录 `format_unavailable`；
+6. 两者均不存在时先检查可见 bot gate；命中时返回不可重试
+   `youtube_auth_required` 并提示运行 `dkol automate setup-browser`，否则记录
+   `format_unavailable`；
 7. 点击格式链接并等待下载。
 
 扩展可能通过 `chrome.downloads` 发起下载，而不一定产生 Playwright 的 page download event。
@@ -267,6 +273,7 @@ JSON 状态采用现有导入中心相同的“临时文件 + 原子替换”写
 ```text
 dkol automate youtube-daily
 dkol automate youtube-daily --dry-run
+dkol automate setup-browser --timeout-minutes N
 dkol automate install-task
 dkol automate uninstall-task
 dkol automate status
@@ -274,6 +281,7 @@ dkol automate status
 
 - `youtube-daily`：执行一次幂等检查/下载/导入；
 - `--dry-run`：只检查播放列表并报告将处理的视频，不点击下载；
+- `setup-browser`：一次性打开独立 profile 完成 YouTube 登录/bot challenge，并验证扩展格式链接；
 - `install-task`：创建或更新 10:00–14:00 的 Windows 定时任务；
 - `uninstall-task`：删除定时任务，不删除下载或处理状态；
 - `status`：显示最近运行、视频状态和关联导入任务。
@@ -313,6 +321,7 @@ dkol automate status
 - Playwright-managed Chromium binary 未安装；
 - Video downloader 扩展不存在；
 - Chromium 未在 selector timeout 内加载配置 ID 的 MV3 service worker；
+- YouTube 独立 profile 尚未完成一次性登录（`youtube_auth_required`）；
 - 扩展选择器/格式 ID 已变化；
 - 下载目录无权限；
 - Task Scheduler 注册失败；
@@ -323,7 +332,7 @@ dkol automate status
 ## 安全与隐私
 
 - 不读取或复制用户 Default Edge 配置中的 Cookies、密码和浏览历史；
-- 不保存 YouTube 登录凭据；
+- YouTube 登录状态只保存在专用 Chromium profile，不复制、导出或记录 Cookie/凭据；
 - 不把本地视频、转写或日志发送给新的第三方系统；
 - 继续使用现有 Maestro、Azure Whisper 和本地数据库；
 - 日志不记录 API key、Cookies 或下载签名 URL；
@@ -359,6 +368,7 @@ automation = [
 - 文件名清理；
 - 扩展版本目录解析；
 - Chromium persistent-context 参数和 service-worker 身份验证；
+- bot gate 优先于 `format_unavailable`，以及 setup-browser 已登录、登录转换和超时关闭；
 - 0.9.1 精确文件名转换和 Chrome uniquify 变体；
 - 仅在 `page.wait_for_timeout()` 期间派发的 late download event；
 - incomplete/hanging event 到达统一 deadline 后 cancel；

@@ -7,6 +7,7 @@ import pytest
 
 from distillation_kol import automation, cli, config
 from distillation_kol.automation import (
+    AutomationBrowserSetupResult,
     AutomationStatus,
     AutomationStatusError,
     InProgressRunRecord,
@@ -122,6 +123,38 @@ def test_youtube_daily_action_hides_unexpected_error(monkeypatch, capsys):
     assert captured.out == ""
     assert captured.err == "youtube-daily: unexpected failure\n"
     assert "secret" not in captured.err
+
+
+def test_setup_browser_cli_passes_timeout_and_prints_typed_result(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    settings = _settings(tmp_path)
+    calls = []
+    result = AutomationBrowserSetupResult(
+        video_id="AAAAAAAAAAA",
+        title="Latest update",
+        url="https://www.youtube.com/watch?v=AAAAAAAAAAA",
+        waited_seconds=30,
+    )
+    monkeypatch.setattr(config, "load_automation_settings", lambda: settings)
+    monkeypatch.setattr(
+        automation,
+        "setup_automation_browser",
+        lambda value, *, timeout_seconds: calls.append(
+            (value, timeout_seconds)
+        )
+        or result,
+    )
+
+    assert cli.main(
+        ["automate", "setup-browser", "--timeout-minutes", "3"]
+    ) == 0
+    assert calls == [(settings, 180)]
+    assert capsys.readouterr().out == (
+        "setup-browser: ready video=AAAAAAAAAAA title=Latest update\n"
+    )
 
 
 def test_install_task_calls_scheduler_and_prints_schedule(tmp_path, monkeypatch, capsys):

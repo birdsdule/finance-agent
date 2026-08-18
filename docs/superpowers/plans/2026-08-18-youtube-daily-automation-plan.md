@@ -114,6 +114,10 @@ python -m pytest tests/test_automation_state.py tests/test_automation_playlist.p
 - [x] 单元测试覆盖 Chromium launch options、service-worker 成功/超时关闭、真实 0.9.1
   文件名/uniquify、只在 `page.wait_for_timeout()` 到达的 late event、未完成 event
   deadline/cancel，以及无关文件拒绝。
+- [x] 本机真实页面出现 `Sign in to confirm you’re not a bot` 后，格式判定优先返回不可重试
+  `youtube_auth_required`；新增 `dkol automate setup-browser --timeout-minutes N`，使用同一
+  可见独立 Chromium profile 完成一次性登录并验证最新 watch page 的扩展格式链接。setup 命令
+  不下载、不复制 Cookie、不写日志，且成功、转换、超时路径都关闭 page/context。
 
 验证：
 
@@ -181,7 +185,7 @@ python -m pytest tests/test_automation_scheduler.py -q
 步骤：
 
 1. 增加 `dkol automate youtube-daily [--dry-run]`。
-2. 增加 install-task、uninstall-task、status。
+2. 增加 `setup-browser --timeout-minutes N`、install-task、uninstall-task、status。
 3. 在导入中心展示调度、最近运行、最新视频、下载/导入状态和错误。
 4. “立即检查”启动独立后台进程，不阻塞页面。
 5. dashboard 中所有自动化异常只显示错误，不使页面崩溃。
@@ -196,15 +200,17 @@ python -m pytest tests/test_dashboard.py -q
 
 步骤：
 
-1. 运行 `dkol automate youtube-daily --dry-run`。
-2. 验证播放列表最新视频 ID 和标题。
-3. 运行一次真实自动下载。
-4. 验证 MP4 文件名、大小和扩展名。
-5. 验证导入任务启动并生成观点/日报。
-6. 运行 `dkol automate install-task`。
-7. 查询任务状态和下一次运行时间。
-8. 手工触发一次任务，确认同 video ID 不重复下载。
-9. 重启 dashboard 并检查自动化状态区域。
+1. 首次运行 `dkol automate setup-browser --timeout-minutes 10`，在真实 bot gate 中完成一次性
+   登录并等待扩展格式链接出现。
+2. 运行 `dkol automate youtube-daily --dry-run`。
+3. 验证播放列表最新视频 ID 和标题。
+4. 运行一次真实自动下载。
+5. 验证 MP4 文件名、大小和扩展名。
+6. 验证导入任务启动并生成观点/日报。
+7. 运行 `dkol automate install-task`。
+8. 查询任务状态和下一次运行时间。
+9. 手工触发一次任务，确认同 video ID 不重复下载。
+10. 重启 dashboard 并检查自动化状态区域。
 
 最终验证：
 

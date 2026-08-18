@@ -296,6 +296,44 @@ def cmd_automate_youtube_daily(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_automate_setup_browser(args: argparse.Namespace) -> int:
+    """Open the dedicated profile for a one-time interactive YouTube sign-in."""
+    from .automation import (
+        AutomationBrowserSetupError,
+        DownloaderError,
+        safe_error_message,
+        setup_automation_browser,
+    )
+
+    try:
+        settings = config.load_automation_settings()
+        result = setup_automation_browser(
+            settings,
+            timeout_seconds=args.timeout_minutes * 60,
+        )
+    except config.AutomationConfigError as exc:
+        print(
+            f"setup-browser: configuration error: {safe_error_message(exc)}",
+            file=sys.stderr,
+        )
+        return 2
+    except (AutomationBrowserSetupError, DownloaderError) as exc:
+        print(
+            f"setup-browser: {exc.code}: {safe_error_message(exc)}",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception:
+        print("setup-browser: unexpected failure", file=sys.stderr)
+        return 1
+
+    print(
+        "setup-browser: ready "
+        f"video={result.video_id} title={_inline(result.title)}"
+    )
+    return 0
+
+
 def cmd_automate_install_task(args: argparse.Namespace) -> int:
     """Install or replace the current user's daily Task Scheduler task."""
     from .automation import install_scheduled_task, safe_error_message
@@ -527,6 +565,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     youtube_daily.set_defaults(func=cmd_automate_youtube_daily)
 
+    setup_browser = automate.add_parser(
+        "setup-browser",
+        help="complete the one-time YouTube sign-in in the dedicated browser profile",
+    )
+    setup_browser.add_argument(
+        "--timeout-minutes",
+        type=_positive_cli_int,
+        default=10,
+        metavar="N",
+        help="maximum visible-browser setup wait (default: 10)",
+    )
+    setup_browser.set_defaults(func=cmd_automate_setup_browser)
+
     install_task = automate.add_parser(
         "install-task",
         help="install or update the Windows daily scheduled task",
@@ -555,6 +606,16 @@ def build_parser() -> argparse.ArgumentParser:
     automation_status.set_defaults(func=cmd_automate_status)
 
     return p
+
+
+def _positive_cli_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
 
 
 def _force_utf8_stdout() -> None:

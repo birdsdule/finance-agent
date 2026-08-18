@@ -70,6 +70,11 @@ from .downloader import (  # noqa: E402
     ExtensionInstallation,
     download_video,
 )
+from .browser_setup import (  # noqa: E402
+    AutomationBrowserSetupError,
+    AutomationBrowserSetupResult,
+    setup_automation_browser,
+)
 from .youtube_daily import RunResult, run_youtube_daily  # noqa: E402
 from .scheduler import (  # noqa: E402
     ScheduledTaskStatus,
@@ -94,6 +99,8 @@ from .control import (  # noqa: E402
 __all__ = [
     "AutomationLaunch",
     "AutomationLaunchError",
+    "AutomationBrowserSetupError",
+    "AutomationBrowserSetupResult",
     "AutomationState",
     "AutomationStateError",
     "AutomationStatus",
@@ -132,5 +139,6 @@ __all__ = [
     "load_latest_in_progress_run_record",
     "load_latest_run_record",
     "safe_error_message",
+    "setup_automation_browser",
     "uninstall_scheduled_task",
 ]

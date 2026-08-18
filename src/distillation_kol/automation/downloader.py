@@ -24,6 +24,7 @@ from .redaction import redact_credentials
 YTDL_BUTTON_SELECTOR = "#ytdl_btn"
 ITAG_18_SELECTOR = "#ytdl_link_18"
 ITAG_22_SELECTOR = "#ytdl_link_22"
+YOUTUBE_BOT_GATE_TEXT = "Sign in to confirm you’re not a bot"
 DEFAULT_MINIMUM_DOWNLOAD_BYTES = 1024 * 1024
 DEFAULT_DIAGNOSTIC_TEXT_CHARS = 16_384
 DOWNLOAD_POLL_INTERVAL_SECONDS = 1.0
@@ -419,6 +420,8 @@ def poll_for_completed_download(
 
 def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
     """Return the preferred progressive MP4 link, falling back from itag 18 to 22."""
+    if youtube_bot_gate_visible(page):
+        raise _youtube_auth_required_error()
     combined_selector = f"{ITAG_18_SELECTOR}, {ITAG_22_SELECTOR}"
     with suppress(Exception):
         page.wait_for_selector(
@@ -426,6 +429,8 @@ def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
             state="attached",
             timeout=timeout_ms,
         )
+    if youtube_bot_gate_visible(page):
+        raise _youtube_auth_required_error()
     for selector in (ITAG_18_SELECTOR, ITAG_22_SELECTOR):
         link = _query_selector(page, selector)
         if link is not None:
@@ -436,6 +441,29 @@ def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
         "at #ytdl_link_18 or fallback itag 22 at #ytdl_link_22. The extension selectors "
         "or formats have changed; install a compatible extension version or update the "
         "automation selectors before retrying.",
+    )
+
+
+def youtube_bot_gate_visible(page: Any) -> bool:
+    """Return whether YouTube's rendered page text shows its authentication gate."""
+    try:
+        body = page.locator("body")
+        visible_text = body.inner_text(timeout=1_000)
+    except Exception:
+        return False
+    if not isinstance(visible_text, str):
+        return False
+    normalized = " ".join(visible_text.replace("\u2019", "'").split()).casefold()
+    expected = YOUTUBE_BOT_GATE_TEXT.replace("\u2019", "'").casefold()
+    return expected in normalized
+
+
+def _youtube_auth_required_error() -> DownloaderConfigError:
+    return DownloaderConfigError(
+        "youtube_auth_required",
+        "YouTube requires a one-time sign-in in the dedicated automation Chromium "
+        "profile. Run `dkol automate setup-browser`, complete the visible browser "
+        "challenge, and then retry the daily automation.",
     )
 
 
@@ -694,6 +722,8 @@ class ChromiumExtensionDownloader:
                 "page_navigation_failed",
                 f"YouTube watch page navigation failed for {video.video_id}: {exc}",
             ) from exc
+        if youtube_bot_gate_visible(page):
+            raise _youtube_auth_required_error()
         try:
             button = page.wait_for_selector(
                 YTDL_BUTTON_SELECTOR,
@@ -704,6 +734,8 @@ class ChromiumExtensionDownloader:
                 raise RuntimeError("selector returned no element")
             button.click()
         except Exception as exc:
+            if youtube_bot_gate_visible(page):
+                raise _youtube_auth_required_error() from exc
             raise DownloaderRetryableError(
                 "extension_button_unavailable",
                 "The Video downloader extension did not inject a clickable #ytdl_btn "
@@ -1648,6 +1680,7 @@ __all__ = [
     "ITAG_18_SELECTOR",
     "ITAG_22_SELECTOR",
     "YTDL_BUTTON_SELECTOR",
+    "YOUTUBE_BOT_GATE_TEXT",
     "DownloadDiagnostic",
     "DownloaderConfigError",
     "DownloaderError",
@@ -1664,5 +1697,6 @@ __all__ = [
     "sanitize_windows_title",
     "select_download_format",
     "snapshot_download_directory",
+    "youtube_bot_gate_visible",
     "write_download_diagnostic",
 ]

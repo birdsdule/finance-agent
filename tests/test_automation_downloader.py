@@ -306,6 +306,20 @@ def test_format_selection_missing_is_non_retryable_extension_incompatibility():
     assert "selectors" in str(exc_info.value)
 
 
+def test_youtube_auth_gate_takes_precedence_over_format_unavailable():
+    page = SelectorPage({"#ytdl_link_18": FakeElement()})
+    page.locator = lambda selector: SimpleNamespace(
+        inner_text=lambda **kwargs: "Sign in to confirm you’re not a bot"
+    )
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        select_download_format(page, timeout_ms=7_000)
+
+    assert exc_info.value.code == "youtube_auth_required"
+    assert exc_info.value.retryable is False
+    assert "dkol automate setup-browser" in str(exc_info.value)
+
+
 class FakeClock:
     def __init__(self, on_sleep=None):
         self.value = 0.0
