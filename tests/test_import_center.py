@@ -200,6 +200,63 @@ def test_active_job_wins_over_newer_terminal_job(monkeypatch, tmp_path):
     assert import_center.latest_job("yt_blogger")["id"] == "active"
 
 
+def test_find_jobs_for_paths_is_scoped_normalized_newest_first_and_includes_terminal(
+    monkeypatch,
+    tmp_path,
+):
+    _paths(monkeypatch, tmp_path)
+    db = tmp_path / "dkol.db"
+    selected = tmp_path / "downloads" / "video.mp4"
+    selected.parent.mkdir()
+    selected.write_bytes(b"video")
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"other")
+    jobs = [
+        {
+            "id": "older-completed",
+            "kol_id": "yt_blogger",
+            "db_path": str(db),
+            "status": "completed",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "files": [{"path": str(selected.resolve())}],
+        },
+        {
+            "id": "newer-failed",
+            "kol_id": "yt_blogger",
+            "db_path": str(tmp_path / "nested" / ".." / "dkol.db"),
+            "status": "failed",
+            "created_at": "2026-08-18T01:00:00+00:00",
+            "files": [{"path": str(selected.parent / "." / selected.name)}],
+        },
+        {
+            "id": "wrong-path",
+            "kol_id": "yt_blogger",
+            "db_path": str(db),
+            "status": "completed",
+            "created_at": "2026-08-18T02:00:00+00:00",
+            "files": [{"path": str(other)}],
+        },
+        {
+            "id": "wrong-db",
+            "kol_id": "yt_blogger",
+            "db_path": str(tmp_path / "other.db"),
+            "status": "completed",
+            "created_at": "2026-08-18T03:00:00+00:00",
+            "files": [{"path": str(selected)}],
+        },
+    ]
+    for job in jobs:
+        import_center.save_job(job)
+
+    found = import_center.find_jobs_for_paths(
+        "yt_blogger",
+        [selected.parent / ".." / "downloads" / selected.name],
+        db_path=tmp_path / "." / "dkol.db",
+    )
+
+    assert [job["id"] for job in found] == ["newer-failed", "older-completed"]
+
+
 def test_concurrent_launches_create_only_one_job(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
     selected = tmp_path / "new.txt"

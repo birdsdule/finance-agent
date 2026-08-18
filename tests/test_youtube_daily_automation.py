@@ -62,6 +62,7 @@ def _record(
     import_job_id=None,
     retryable=False,
     error=None,
+    consumed_import_job_ids=(),
 ):
     return VideoRecord(
         video_id=video_id,
@@ -74,6 +75,7 @@ def _record(
         final_status=final_status,
         retryable=retryable,
         error=error,
+        consumed_import_job_ids=consumed_import_job_ids,
     )
 
 
@@ -148,6 +150,7 @@ class FakeImports:
             "kol_id": "yt_blogger",
             "db_path": str(self.db_path),
             "status": status,
+            "created_at": f"2026-08-18T00:{len(self.jobs):02d}:00+00:00",
             "finished_at": (
                 "2026-08-18T01:00:00+00:00"
                 if status not in {"queued", "running"}
@@ -176,6 +179,19 @@ class FakeImports:
         assert kol_id == "yt_blogger"
         assert Path(db_path).resolve() == self.db_path
         return self.active_value
+
+    def find_jobs_for_paths(self, kol_id, paths, db_path=None):
+        assert kol_id == "yt_blogger"
+        assert Path(db_path).resolve() == self.db_path
+        normalized = {str(Path(path).resolve()).casefold() for path in paths}
+        return [
+            job
+            for job in reversed(tuple(self.jobs.values()))
+            if any(
+                str(Path(item["path"]).resolve()).casefold() in normalized
+                for item in job["files"]
+            )
+        ]
 
     def load_job(self, job_id):
         return self.jobs.get(job_id)
@@ -212,6 +228,7 @@ def _install_fakes(monkeypatch, tmp_path, entries, *, failures=None):
     )
     monkeypatch.setattr(daily, "discover_playlist_videos", discover)
     monkeypatch.setattr(daily, "active_job", imports.active_job)
+    monkeypatch.setattr(daily, "find_jobs_for_paths", imports.find_jobs_for_paths)
     monkeypatch.setattr(daily, "load_job", imports.load_job)
     monkeypatch.setattr(daily, "start_import_job", imports.start_import_job)
     return downloader, imports, seen_pages
@@ -223,6 +240,21 @@ def _run(settings, imports, *, dry_run=False):
         settings=settings,
         db_path=imports.db_path,
     )
+
+
+def _assert_single_run_artifacts(settings, result):
+    run_paths = list(settings.runs_dir.glob("*.json"))
+    log_paths = list(settings.logs_dir.glob("*.log"))
+    assert run_paths == [settings.runs_dir / f"{result.run_id}.json"]
+    assert log_paths == [settings.logs_dir / f"{result.run_id}.log"]
+    log_bytes = log_paths[0].read_bytes()
+    log_text = log_bytes.decode("utf-8")
+    assert len(log_bytes) <= daily.RUN_LOG_MAX_BYTES
+    assert f"timestamp={result.started_at} stage=run-started" in log_text
+    assert (
+        f"timestamp={result.finished_at} stage=run-finished "
+        f"outcome={result.outcome.value}"
+    ) in log_text
 
 
 def test_lock_already_held_returns_without_browser_or_state(monkeypatch, tmp_path):
@@ -422,6 +454,39 @@ def test_download_configuration_failure_stops_remaining_downloads(
     assert "extension_missing" in record.error
 
 
+def test_format_unavailable_persists_dedicated_nonretryable_status(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    failure = DownloaderConfigError(
+        "format_unavailable",
+        "required MP4 format is unavailable",
+    )
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+        failures={VIDEO_IDS[0]: failure},
+    )
+
+    result = _run(settings, imports)
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    second = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.CONFIGURATION_ERROR
+    assert result.retryable is False
+    assert result.errors == (
+        "format_unavailable: required MP4 format is unavailable",
+    )
+    assert record.download_status == VideoStatus.FORMAT_UNAVAILABLE
+    assert record.final_status == VideoStatus.FORMAT_UNAVAILABLE
+    assert record.retryable is False
+    assert record.error == result.errors[0]
+    assert second.outcome == RunOutcome.NO_NEW_VIDEO
+    assert downloader.download_calls == [VIDEO_IDS[0]]
+
+
 def test_first_run_configuration_failure_keeps_newest_only_bootstrap_on_retry(
     monkeypatch,
     tmp_path,
@@ -518,6 +583,82 @@ def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
     completed = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert completed.final_status == VideoStatus.COMPLETED
     assert len(imports.start_calls) == 1
+
+
+def test_crash_after_import_start_recovers_terminal_success_without_duplicate(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    original_mark_import_running = daily._mark_import_running
+
+    def crash_before_state_marking(*args, **kwargs):
+        raise KeyboardInterrupt("simulated crash")
+
+    monkeypatch.setattr(daily, "_mark_import_running", crash_before_state_marking)
+    with pytest.raises(KeyboardInterrupt, match="simulated crash"):
+        _run(settings, imports)
+
+    job = imports.jobs["job-1"]
+    job["status"] = "completed"
+    job["files"][0]["status"] = "imported"
+    job["finished_at"] = "2026-08-18T01:00:00+00:00"
+    imports.active_value = None
+    monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
+
+    recovered = _run(settings, imports)
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert recovered.outcome == RunOutcome.COMPLETED
+    assert len(imports.start_calls) == 1
+    assert record.import_job_id == "job-1"
+    assert record.final_status == VideoStatus.COMPLETED
+
+
+def test_recovered_terminal_failure_is_consumed_before_next_retry_job(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    original_mark_import_running = daily._mark_import_running
+
+    def crash_before_state_marking(*args, **kwargs):
+        raise KeyboardInterrupt("simulated crash")
+
+    monkeypatch.setattr(daily, "_mark_import_running", crash_before_state_marking)
+    with pytest.raises(KeyboardInterrupt, match="simulated crash"):
+        _run(settings, imports)
+
+    failed_job = imports.jobs["job-1"]
+    failed_job["status"] = "failed"
+    failed_job["files"][0]["status"] = "failed"
+    failed_job["files"][0]["error"] = "decoder exploded"
+    failed_job["errors"] = ["decoder exploded"]
+    failed_job["finished_at"] = "2026-08-18T01:00:00+00:00"
+    imports.active_value = None
+    monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
+
+    recovered = _run(settings, imports)
+    failed_record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    retried = _run(settings, imports)
+    retried_record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+
+    assert recovered.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert failed_record.import_job_id == "job-1"
+    assert failed_record.consumed_import_job_ids == ("job-1",)
+    assert retried.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert len(imports.start_calls) == 2
+    assert retried_record.import_job_id == "job-2"
 
 
 def test_matching_active_job_attaches_subset_and_defers_unrelated_pending_paths(
@@ -873,6 +1014,50 @@ def test_run_record_error_redaction_removes_headers_assignments_and_signed_queri
     assert persisted.errors == result.errors
 
 
+def test_run_error_redacts_quoted_keys_and_full_authorization_credentials(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    secrets = (
+        "json-api-secret",
+        "dict-cookie-secret",
+        "dict-cookie-second-secret",
+        "access-secret",
+        "password-secret",
+        "token-secret",
+        "apikey-secret",
+        "basic-secret",
+        "bearer-secret",
+        "custom-secret",
+    )
+    message = (
+        "discovery failure category=navigation context=playlist\n"
+        '{"api_key":"json-api-secret","access_token":"access-secret"}\n'
+        "{'cookie':'dict-cookie-secret; b=dict-cookie-second-secret',"
+        "'password':'password-secret','token':'token-secret'}\n"
+        "Authorization: ApiKey apikey-secret\n"
+        "Authorization: Basic basic-secret\n"
+        "Authorization: Bearer bearer-secret\n"
+        "Authorization: CustomScheme custom-secret"
+    )
+
+    async def fail_discovery(page, settings):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
+
+    result = _run(settings, imports)
+    redacted = result.errors[0]
+
+    assert "category=navigation" in redacted
+    assert "context=playlist" in redacted
+    assert redacted.count("Authorization: <redacted>") == 4
+    assert all(secret not in redacted for secret in secrets)
+    assert load_run_record(result.run_id, settings).errors == result.errors
+
+
 def test_run_records_are_immutable_and_include_full_result(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
@@ -906,3 +1091,79 @@ def test_corrupt_state_produces_explicit_failure_run_record(monkeypatch, tmp_pat
     record = load_run_record(result.run_id, settings)
     assert record.errors == result.errors
     assert record.status == RunStatus.FAILURE
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "dry",
+        "no_new",
+        "deferred",
+        "success",
+        "browser_configuration",
+        "discovery_error",
+        "corrupt_state",
+        "state_mismatch",
+    ],
+)
+def test_every_owned_early_exit_writes_one_run_record_and_bounded_log(
+    monkeypatch,
+    tmp_path,
+    scenario,
+):
+    settings = _settings(tmp_path)
+    entries = _entries(VIDEO_IDS[0])
+    if scenario == "no_new":
+        _seed(settings, last_known=VIDEO_IDS[0], records={VIDEO_IDS[0]: _record(VIDEO_IDS[0])})
+    elif scenario == "deferred":
+        downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+        downloaded.write_bytes(b"downloaded")
+        _seed(
+            settings,
+            last_known=VIDEO_IDS[0],
+            records={
+                VIDEO_IDS[0]: _record(
+                    VIDEO_IDS[0],
+                    path=downloaded,
+                    final_status=VideoStatus.DOWNLOADED,
+                )
+            },
+        )
+        entries = []
+    downloader, imports, _ = _install_fakes(monkeypatch, tmp_path, entries)
+    if scenario == "deferred":
+        unrelated = tmp_path / "unrelated.mp4"
+        unrelated.write_bytes(b"unrelated")
+        imports.active_value = imports.job("unrelated", [unrelated], status="running")
+    elif scenario == "success":
+        imports.quick_status = "completed"
+    elif scenario == "browser_configuration":
+        async def fail_configuration(page, settings):
+            raise DownloaderConfigError("extension_missing", "extension unavailable")
+
+        monkeypatch.setattr(daily, "discover_playlist_videos", fail_configuration)
+    elif scenario == "discovery_error":
+        async def fail_discovery(page, settings):
+            raise RuntimeError("navigation failed token=secret")
+
+        monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
+    elif scenario == "corrupt_state":
+        settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+        settings.state_path.write_text('{"version": 1, "videos": ', encoding="utf-8")
+    elif scenario == "state_mismatch":
+        settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "revision": 0,
+            "playlist_url": "https://www.youtube.com/playlist?list=DIFFERENT",
+            "last_known_video_id": None,
+            "videos": {},
+        }
+        settings.state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _run(settings, imports, dry_run=scenario == "dry")
+
+    _assert_single_run_artifacts(settings, result)
+    assert load_run_record(result.run_id, settings).outcome == result.outcome
+    log_text = (settings.logs_dir / f"{result.run_id}.log").read_text(encoding="utf-8")
+    assert "secret" not in log_text

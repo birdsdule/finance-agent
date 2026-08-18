@@ -54,6 +54,7 @@ class VideoRecord:
     retryable: bool = False
     updated_at: str | None = None
     processing_run_id: str | None = None
+    consumed_import_job_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +72,7 @@ class VideoRecord:
             "retryable": self.retryable,
             "updated_at": self.updated_at,
             "processing_run_id": self.processing_run_id,
+            "consumed_import_job_ids": list(self.consumed_import_job_ids),
         }
 
     @classmethod
@@ -94,6 +96,11 @@ class VideoRecord:
             retryable=_boolean(payload, "retryable", default=False),
             updated_at=_optional_string(payload, "updated_at"),
             processing_run_id=_optional_string(payload, "processing_run_id"),
+            consumed_import_job_ids=_string_tuple(
+                payload,
+                "consumed_import_job_ids",
+                default=(),
+            ),
         )
 
 

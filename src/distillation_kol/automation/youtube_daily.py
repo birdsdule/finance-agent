@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import config
 from ..file_lock import advisory_file_lock
-from ..import_center import active_job, load_job, start_import_job
+from ..import_center import active_job, find_jobs_for_paths, load_job, start_import_job
 from . import (
     AutomationState,
     ChromiumExtensionDownloader,
@@ -31,6 +31,7 @@ from . import (
     VideoStatus,
 )
 from .playlist import discover_playlist_videos, select_playlist_videos
+from .redaction import redact_credentials
 from .state import AutomationStateError, ensure_automation_directories, save_run_record
 
 _ACTIVE_IMPORT_STATUSES = {"queued", "running"}
@@ -90,6 +91,7 @@ _SIGNED_QUERY_KEYS = {
     "x-goog-credential",
     "x-goog-signature",
 }
+RUN_LOG_MAX_BYTES = 16_384
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,16 +210,40 @@ def run_youtube_daily(
             retryable=True,
         )
 
+    result: RunResult | None = None
+    raised: BaseException | None = None
+    traceback = None
     try:
-        return _run_locked(
-            run_id=run_id,
-            started_at=started_at,
-            dry_run=dry_run,
-            settings=resolved,
-            db_path=db_path,
-        )
+        try:
+            result = _run_locked(
+                run_id=run_id,
+                started_at=started_at,
+                dry_run=dry_run,
+                settings=resolved,
+                db_path=db_path,
+            )
+        except BaseException as exc:
+            raised = exc
+            traceback = exc.__traceback__
+            result = RunResult(
+                run_id=run_id,
+                started_at=started_at,
+                finished_at=_utc_now().isoformat(),
+                outcome=RunOutcome.RETRYABLE_FAILURE,
+                status=RunStatus.FAILURE,
+                errors=(_safe_error(exc),),
+                retryable=True,
+            )
+        finally:
+            if result is not None:
+                result = _finalize_owned_run(result, resolved)
     finally:
         run_lock.__exit__(None, None, None)
+    if raised is not None:
+        raise raised.with_traceback(traceback)
+    if result is None:
+        raise RuntimeError("YouTube automation run ended without a result")
+    return result
 
 
 def _run_locked(
@@ -252,6 +278,13 @@ def _run_locked(
             progress=progress,
         )
         if browser_error is not None:
+            current_state = store.load()
+            if selected and any(
+                (record := current_state.videos.get(entry.video_id)) is not None
+                and record.download_status == VideoStatus.FORMAT_UNAVAILABLE
+                for entry in selected
+            ):
+                _advance_baseline(store, entries, first_state=first_state)
             outcome, status, retryable = browser_error
             return _finish(
                 run_id,
@@ -412,7 +445,15 @@ def _discover_and_download(
                     downloaded_path = downloader.download(entry)
                 except DownloaderError as exc:
                     message = _downloader_error(exc)
-                    if isinstance(exc, DownloaderConfigError) and first_state:
+                    if exc.code == "format_unavailable":
+                        _fail_download(
+                            store,
+                            entry.video_id,
+                            message,
+                            False,
+                            status=VideoStatus.FORMAT_UNAVAILABLE,
+                        )
+                    elif isinstance(exc, DownloaderConfigError) and first_state:
                         _rollback_download_configuration_failure(store, entry.video_id)
                     else:
                         _fail_download(store, entry.video_id, message, exc.retryable)
@@ -502,6 +543,9 @@ def _prepare_download(
             retryable=False,
             updated_at=now,
             processing_run_id=run_id,
+            consumed_import_job_ids=(
+                current.consumed_import_job_ids if current is not None else ()
+            ),
         )
         videos = dict(state.videos)
         videos[entry.video_id] = record
@@ -538,16 +582,18 @@ def _fail_download(
     video_id: str,
     error: str,
     retryable: bool,
+    *,
+    status: VideoStatus = VideoStatus.FAILED,
 ) -> None:
     def mutation(state: AutomationState) -> AutomationState:
         record = state.videos[video_id]
         videos = dict(state.videos)
         videos[video_id] = replace(
             record,
-            download_status=VideoStatus.FAILED,
+            download_status=status,
             download_path=None,
             error=error,
-            final_status=VideoStatus.FAILED,
+            final_status=status,
             completed_at=None,
             retryable=retryable,
             updated_at=_utc_now().isoformat(),
@@ -652,6 +698,10 @@ def _synchronize_import_jobs(
         record.import_job_id
         for record in state.videos.values()
         if record.import_job_id
+        and not (
+            record.retryable
+            and record.import_job_id in record.consumed_import_job_ids
+        )
     }
     for job_id in sorted(job_ids):
         try:
@@ -793,6 +843,9 @@ def _apply_import_status(
                     processing_run_id=None,
                 )
             else:
+                consumed_job_ids = record.consumed_import_job_ids
+                if job_id not in consumed_job_ids:
+                    consumed_job_ids = (*consumed_job_ids, job_id)
                 videos[video_id] = replace(
                     record,
                     download_status=VideoStatus.DOWNLOADED,
@@ -802,6 +855,7 @@ def _apply_import_status(
                     retryable=True,
                     updated_at=now,
                     processing_run_id=None,
+                    consumed_import_job_ids=consumed_job_ids,
                 )
         return replace(state, videos=videos)
 
@@ -839,6 +893,44 @@ def _start_or_defer_import(
     db_path: str | Path | None,
     progress: _RunProgress,
 ) -> tuple[RunOutcome, RunStatus] | None:
+    try:
+        recovered_video_ids = _attach_persisted_import_jobs(
+            store,
+            pending=pending,
+            settings=settings,
+            db_path=db_path,
+            progress=progress,
+        )
+    except Exception as exc:
+        message = _safe_error(exc)
+        progress.errors.append(message)
+        progress.retryable = True
+        if pending:
+            _mark_import_start_failed(store, pending, message)
+        return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+
+    if recovered_video_ids:
+        sync_errors, sync_retryable = _synchronize_import_jobs(
+            store,
+            settings=settings,
+            db_path=db_path,
+        )
+        progress.errors.extend(sync_errors)
+        progress.retryable = progress.retryable or sync_retryable
+        pending = _downloaded_records(store.load())
+        if not pending:
+            recovered_statuses = {
+                store.load().videos[video_id].final_status
+                for video_id in recovered_video_ids
+            }
+            if VideoStatus.FAILED in recovered_statuses:
+                return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+            if VideoStatus.IMPORT_RUNNING in recovered_statuses:
+                return RunOutcome.IMPORT_RUNNING, RunStatus.DEFERRED
+            if VideoStatus.COMPLETED_WITH_ERRORS in recovered_statuses:
+                return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
+            return RunOutcome.COMPLETED, RunStatus.SUCCESS
+
     try:
         current = active_job(settings.kol_id, db_path=db_path)
         if current is not None and not _job_matches_scope(
@@ -936,6 +1028,54 @@ def _start_or_defer_import(
         progress.retryable = True
         return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
     return RunOutcome.DOWNLOADED_IMPORT_STARTED, RunStatus.SUCCESS
+
+
+def _attach_persisted_import_jobs(
+    store: StateStore,
+    *,
+    pending: list[tuple[str, str]],
+    settings: config.AutomationSettings,
+    db_path: str | Path | None,
+    progress: _RunProgress,
+) -> set[str]:
+    if not pending:
+        return set()
+    jobs = find_jobs_for_paths(
+        settings.kol_id,
+        [path for _, path in pending],
+        db_path=db_path,
+    )
+    state = store.load()
+    assignments: dict[str, tuple[dict[str, Any], list[tuple[str, str]]]] = {}
+    for video_id, path in pending:
+        record = state.videos[video_id]
+        normalized = _normalized_path(path)
+        if normalized is None:
+            continue
+        for job in jobs:
+            job_id = job.get("id")
+            status = str(job.get("status", ""))
+            if (
+                not isinstance(job_id, str)
+                or not job_id
+                or job_id in record.consumed_import_job_ids
+                or status not in _ACTIVE_IMPORT_STATUSES | _TERMINAL_IMPORT_STATUSES
+                or not _job_matches_scope(job, settings=settings, db_path=db_path)
+                or normalized not in _job_file_paths(job)
+            ):
+                continue
+            assigned_job, assigned_items = assignments.setdefault(job_id, (job, []))
+            assigned_items.append((video_id, path))
+            assignments[job_id] = (assigned_job, assigned_items)
+            break
+
+    recovered_video_ids: set[str] = set()
+    for job_id, (_, items) in assignments.items():
+        if progress.import_job_id is None:
+            progress.import_job_id = job_id
+        _mark_import_running(store, items, job_id)
+        recovered_video_ids.update(video_id for video_id, _ in items)
+    return recovered_video_ids
 
 
 def _mark_import_running(
@@ -1139,6 +1279,23 @@ def _finish(
         errors=tuple(progress.errors),
         retryable=retryable,
     )
+    return result
+
+
+def _finalize_owned_run(
+    result: RunResult,
+    settings: config.AutomationSettings,
+) -> RunResult:
+    try:
+        _save_run_log(result, settings)
+    except Exception as exc:
+        result = replace(
+            result,
+            outcome=RunOutcome.RETRYABLE_FAILURE,
+            status=RunStatus.FAILURE,
+            errors=(*result.errors, _safe_error(exc)),
+            retryable=True,
+        )
     try:
         save_run_record(result.to_run_record(settings.playlist_url), settings)
     except Exception as exc:
@@ -1150,6 +1307,33 @@ def _finish(
             retryable=True,
         )
     return result
+
+
+def _save_run_log(
+    result: RunResult,
+    settings: config.AutomationSettings,
+) -> Path:
+    settings.logs_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.logs_dir / f"{result.run_id}.log"
+    lines = [
+        f"timestamp={result.started_at} stage=run-started run_id={result.run_id}",
+        (
+            f"timestamp={result.finished_at} stage=run-finished "
+            f"outcome={result.outcome.value} status={result.status.value} "
+            f"retryable={str(result.retryable).lower()}"
+        ),
+    ]
+    lines.extend(
+        f"timestamp={result.finished_at} stage=error error={_safe_error(error)}"
+        for error in result.errors
+    )
+    encoded = ("\n".join(lines) + "\n").encode("utf-8")
+    bounded = encoded[:RUN_LOG_MAX_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
+    with path.open("xb") as handle:
+        handle.write(bounded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path
 
 
 def _downloader_error(error: DownloaderError) -> str:
@@ -1197,7 +1381,7 @@ def _safe_error(error: object) -> str:
         ),
         text,
     )
-    return text[:2000]
+    return redact_credentials(text)[:2000]
 
 
 def _append_unique(values: list[str], value: str) -> None:

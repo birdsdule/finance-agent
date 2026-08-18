@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import sys
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -411,6 +412,44 @@ def _jobs_for(
         if job_identity == db_identity:
             jobs.append(job)
     return sorted(jobs, key=lambda item: item.get("created_at", ""), reverse=True)
+
+
+def find_jobs_for_paths(
+    kol_id: str,
+    paths: Iterable[str | Path],
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return newest-first persisted jobs containing any normalized requested path."""
+    requested = {
+        identity
+        for path in paths
+        if (identity := _path_identity(path)) is not None
+    }
+    if not requested:
+        return []
+    matches: list[dict[str, Any]] = []
+    for job in _jobs_for(kol_id, db_path):
+        files = job.get("files")
+        if not isinstance(files, list):
+            continue
+        job_paths = {
+            identity
+            for item in files
+            if isinstance(item, dict)
+            and (identity := _path_identity(item.get("path"))) is not None
+        }
+        if requested & job_paths:
+            matches.append(job)
+    return matches
+
+
+def _path_identity(value: object) -> str | None:
+    if not isinstance(value, (str, Path)):
+        return None
+    try:
+        return os.path.normcase(str(Path(value).expanduser().resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def latest_job(

@@ -633,6 +633,38 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     assert "<redacted>" in text
 
 
+def test_redaction_covers_quoted_keys_and_full_authorization_credentials():
+    secrets = (
+        "json-api-secret",
+        "dict-cookie-secret",
+        "dict-cookie-second-secret",
+        "access-secret",
+        "password-secret",
+        "token-secret",
+        "apikey-secret",
+        "basic-secret",
+        "bearer-secret",
+        "custom-secret",
+    )
+    value = (
+        "download failure category=configuration context=format\n"
+        '{"api_key":"json-api-secret","access_token":"access-secret"}\n'
+        "{'cookie':'dict-cookie-secret; b=dict-cookie-second-secret',"
+        "'password':'password-secret','token':'token-secret'}\n"
+        "Authorization: ApiKey apikey-secret\n"
+        "Authorization: Basic basic-secret\n"
+        "Authorization: Bearer bearer-secret\n"
+        "Authorization: CustomScheme custom-secret"
+    )
+
+    redacted = downloader_module._redact_sensitive_text(value)
+
+    assert "category=configuration" in redacted
+    assert "context=format" in redacted
+    assert redacted.count("Authorization: <redacted>") == 4
+    assert all(secret not in redacted for secret in secrets)
+
+
 def test_diagnostic_long_error_cannot_displace_dom_structure(tmp_path):
     artifacts = write_download_diagnostic(
         DiagnosticPage(),

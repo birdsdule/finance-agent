@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from .. import config
 from . import PlaylistVideo
+from .redaction import redact_credentials
 
 YTDL_BUTTON_SELECTOR = "#ytdl_btn"
 ITAG_18_SELECTOR = "#ytdl_link_18"
@@ -45,7 +46,7 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{number}" for number in range(1, 10)),
 }
 _SENSITIVE_ASSIGNMENT_PATTERN = re.compile(
-    r"(?i)\b(api[_-]?key|authorization|sig|signature|token)"
+    r"(?i)\b(api[_-]?key|sig|signature|token)"
     r"\s*[:=]\s*[^,\s;&]+"
 )
 _COOKIE_PATTERN = re.compile(
@@ -1620,6 +1621,7 @@ def _redact_sensitive_text(value: str) -> str:
         lambda match: f"{match.group(1)}=<redacted>",
         redacted,
     )
+    redacted = redact_credentials(redacted)
 
     def redact_url(match: re.Match[str]) -> str:
         raw = match.group(0)
