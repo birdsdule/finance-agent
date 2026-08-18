@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -38,6 +39,16 @@ def resolve_db_path(db_path: str | Path | None = None) -> Path:
 def db_path_identity(db_path: str | Path | None = None) -> str:
     """Return a platform-normalized identity suitable for comparisons and hashes."""
     return os.path.normcase(str(resolve_db_path(db_path)))
+
+
+def db_path_hash(
+    db_path: str | Path | None = None,
+    *,
+    length: int = 12,
+) -> str:
+    """Return a deterministic short hash of the normalized database identity."""
+    return sha256(db_path_identity(db_path).encode("utf-8")).hexdigest()[:length]
+
 
 # --- LLM provider (distillation + agents) ---
 # "maestro"/"openai": OpenAI-compatible endpoint (e.g. local Agent Maestro serving

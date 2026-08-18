@@ -68,7 +68,7 @@ def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
     )
     identity = config.db_path_identity(db)
     assert binding["database_identity"] == identity
-    assert binding["database_identity_sha256"] == briefing._identity_digest(identity)
+    assert binding["database_identity_sha256"] == config.db_path_hash(db, length=64)
 
     second = briefing.build_briefing("yt_blogger", day=date(2026, 8, 3), call=counting_call)
     assert second.cached is True and calls["n"] == 1     # no new LLM call
@@ -132,31 +132,50 @@ def test_briefing_cache_is_scoped_by_database(tmp_path, monkeypatch):
     ) == "briefing 2"
 
 
-def test_legacy_cache_binding_does_not_follow_changed_default_db(
+def test_unbound_legacy_cache_is_not_adopted_after_default_db_changes(
     tmp_path,
     monkeypatch,
 ):
     cache_dir = tmp_path / "briefings"
     db_a = tmp_path / "a.db"
     db_b = tmp_path / "b.db"
+    _seed(db_b)
     day = date(2026, 8, 3)
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", cache_dir)
     monkeypatch.setattr(config, "DB_PATH", db_a)
+    monkeypatch.setattr(
+        briefing,
+        "load_kols",
+        lambda: {
+            "yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube"),
+        },
+    )
     legacy_cache = cache_dir / "yt_blogger_2026-08-03.md"
     legacy_cache.parent.mkdir(parents=True)
     legacy_cache.write_text("database A cached text", encoding="utf-8")
 
-    assert briefing.load_cached_briefing("yt_blogger", day) == "database A cached text"
-    binding = json.loads(
-        (cache_dir / ".legacy-cache-binding.json").read_text(encoding="utf-8")
-    )
-    assert binding["database_identity"] == config.db_path_identity(db_a)
+    assert not (cache_dir / ".legacy-cache-binding.json").exists()
 
     monkeypatch.setattr(config, "DB_PATH", db_b)
 
     assert briefing.load_cached_briefing("yt_blogger", day) is None
-    assert briefing._cache_path("yt_blogger", day, db_b) != legacy_cache
     assert legacy_cache.read_text(encoding="utf-8") == "database A cached text"
+    assert not (cache_dir / ".legacy-cache-binding.json").exists()
+
+    result = briefing.build_briefing(
+        "yt_blogger",
+        day=day,
+        force=True,
+        call=lambda *args, **kwargs: "database B regenerated text",
+    )
+
+    assert result.text == "database B regenerated text"
+    assert legacy_cache.read_text(encoding="utf-8") == result.text
+    binding = json.loads(
+        (cache_dir / ".legacy-cache-binding.json").read_text(encoding="utf-8")
+    )
+    assert binding["database_identity"] == config.db_path_identity(db_b)
+    assert briefing.load_cached_briefing("yt_blogger", day) == result.text
 
 
 def test_load_cached_briefing_never_calls_llm(tmp_path, monkeypatch):
@@ -164,7 +183,7 @@ def test_load_cached_briefing_never_calls_llm(tmp_path, monkeypatch):
     day = date(2026, 8, 3)
 
     assert briefing.load_cached_briefing("yt_blogger", day) is None
-    path = config.BRIEF_CACHE_DIR / "yt_blogger_2026-08-03.md"
+    path = briefing._cache_path("yt_blogger", day)
     path.parent.mkdir(parents=True)
     path.write_text("  cached text\n", encoding="utf-8")
     assert briefing.load_cached_briefing("yt_blogger", day) == "cached text"

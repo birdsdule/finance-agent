@@ -71,7 +71,7 @@ def _save_briefing(
     result = build_briefing(kol_id, day, force=True, db_path=db_path)
     when = datetime(day.year, day.month, day.day).astimezone()
     return write_consult(
-        "brief",
+        f"brief-{config.db_path_hash(db_path)}",
         f"{result.kol_name} {day.isoformat()} 视频简报",
         result.text,
         meta={

@@ -633,6 +633,34 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
     assert "2026-08-11 日报生成失败: LLM unavailable" in result["errors"]
 
 
+def test_save_briefing_scopes_consult_path_by_database(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CONSULT_DIR", tmp_path / "consults")
+    day = date(2026, 8, 10)
+    db_a = tmp_path / "a.db"
+    db_b = tmp_path / "b.db"
+
+    def fake_build_briefing(kol_id, requested_day, force=False, db_path=None):
+        assert (kol_id, requested_day, force) == ("yt_blogger", day, True)
+        return SimpleNamespace(
+            kol_name="RhinoFinance",
+            text="same briefing",
+            beliefs=[],
+        )
+
+    monkeypatch.setattr(import_worker, "build_briefing", fake_build_briefing)
+
+    path_a = import_worker._save_briefing("yt_blogger", day, db_path=db_a)
+    path_b = import_worker._save_briefing("yt_blogger", day, db_path=db_b)
+
+    assert path_a != path_b
+    assert path_a.parent == path_b.parent == config.CONSULT_DIR / day.isoformat()
+    assert f"brief-{config.db_path_hash(db_a)}" in path_a.name
+    assert f"brief-{config.db_path_hash(db_b)}" in path_b.name
+    title_a = path_a.read_text(encoding="utf-8").splitlines()[0]
+    title_b = path_b.read_text(encoding="utf-8").splitlines()[0]
+    assert title_a == title_b == "# RhinoFinance 2026-08-10 视频简报"
+
+
 def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "dkol.db")

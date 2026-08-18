@@ -12,7 +12,6 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -63,10 +62,6 @@ def _legacy_cache_binding_lock_path() -> Path:
     return Path(config.BRIEF_CACHE_DIR) / _LEGACY_CACHE_BINDING_LOCK_FILE
 
 
-def _identity_digest(identity: str) -> str:
-    return sha256(identity.encode("utf-8")).hexdigest()
-
-
 def _read_legacy_cache_binding(path: Path) -> str | None:
     try:
         binding = json.loads(path.read_text(encoding="utf-8"))
@@ -76,7 +71,10 @@ def _read_legacy_cache_binding(path: Path) -> str | None:
         return None
     identity = binding.get("database_identity")
     digest = binding.get("database_identity_sha256")
-    if not isinstance(identity, str) or digest != _identity_digest(identity):
+    if (
+        not isinstance(identity, str)
+        or digest != config.db_path_hash(identity, length=64)
+    ):
         return None
     return identity
 
@@ -97,20 +95,61 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
             pass
 
 
-def _uses_legacy_cache(
-    identity: str,
-    default_identity: str,
-    *,
-    bind_if_unclaimed: bool,
-) -> bool:
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _legacy_cache_path(kol_id: str, day: date) -> Path:
+    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}.md"
+
+
+def _cache_path(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None = None,
+) -> Path:
+    identity = config.db_path_identity(db_path)
+    binding_identity = _read_legacy_cache_binding(_legacy_cache_binding_path())
+    suffix = "" if identity == binding_identity else f"_{config.db_path_hash(db_path)}"
+    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}{suffix}.md"
+
+
+def _write_cached_briefing(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None,
+    text: str,
+) -> Path:
+    identity = config.db_path_identity(db_path)
     binding_path = _legacy_cache_binding_path()
     binding_identity = _read_legacy_cache_binding(binding_path)
     if binding_identity is not None:
-        return identity == binding_identity
-    if binding_path.exists() or identity != default_identity:
-        return False
-    if not bind_if_unclaimed:
-        return True
+        path = (
+            _legacy_cache_path(kol_id, day)
+            if identity == binding_identity
+            else _cache_path(kol_id, day, db_path)
+        )
+        _atomic_write_text(path, text)
+        return path
+
+    legacy_path = _legacy_cache_path(kol_id, day)
+    default_identity = config.db_path_identity(config.DB_PATH)
+    if identity != default_identity and not legacy_path.exists():
+        path = _cache_path(kol_id, day, db_path)
+        _atomic_write_text(path, text)
+        return path
 
     with advisory_file_lock(
         _legacy_cache_binding_lock_path(),
@@ -118,37 +157,32 @@ def _uses_legacy_cache(
     ):
         binding_identity = _read_legacy_cache_binding(binding_path)
         if binding_identity is not None:
-            return identity == binding_identity
-        if binding_path.exists():
-            return False
+            path = (
+                legacy_path
+                if identity == binding_identity
+                else _cache_path(kol_id, day, db_path)
+            )
+            _atomic_write_text(path, text)
+            return path
+
+        if identity != default_identity and not legacy_path.exists():
+            path = _cache_path(kol_id, day, db_path)
+            _atomic_write_text(path, text)
+            return path
+
+        _atomic_write_text(legacy_path, text)
         _atomic_write_json(
             binding_path,
             {
                 "version": 1,
                 "database_identity": identity,
-                "database_identity_sha256": _identity_digest(identity),
+                "database_identity_sha256": config.db_path_hash(
+                    db_path,
+                    length=64,
+                ),
             },
         )
-        return True
-
-
-def _cache_path(
-    kol_id: str,
-    day: date,
-    db_path: str | Path | None = None,
-    *,
-    bind_legacy: bool = False,
-) -> Path:
-    identity = config.db_path_identity(db_path)
-    default_identity = config.db_path_identity(config.DB_PATH)
-    suffix = "" if _uses_legacy_cache(
-        identity,
-        default_identity,
-        bind_if_unclaimed=bind_legacy,
-    ) else (
-        f"_{_identity_digest(identity)[:12]}"
-    )
-    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}{suffix}.md"
+        return legacy_path
 
 
 def load_cached_briefing(
@@ -158,9 +192,6 @@ def load_cached_briefing(
 ) -> str | None:
     """Return a persisted briefing without invoking the LLM."""
     path = _cache_path(kol_id, day, db_path)
-    if not path.exists():
-        return None
-    path = _cache_path(kol_id, day, db_path, bind_legacy=True)
     if not path.exists():
         return None
     return path.read_text(encoding="utf-8").strip()
@@ -197,9 +228,10 @@ def build_briefing(
 
     Read-through persistent cache: once generated, the raw text is stored under
     config.BRIEF_CACHE_DIR and reused only for the same normalized database path.
-    The first default database is persistently bound to the legacy <kol>_<day>.md
-    filename; later default-path changes use hashed filenames. Pass force=True to
-    regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
+    Unbound legacy <kol>_<day>.md files are ignored until a generated write safely
+    binds them to a database. With no legacy file, the first default-database write
+    creates the legacy filename and binding. Pass force=True to regenerate (e.g. a
+    fresh import for that day, or the dashboard's 🔄 button).
     `call` defaults to llm.call_text.
     """
     if call is None:
@@ -240,7 +272,5 @@ def build_briefing(
         model=config.RESEARCH_MODEL,
         max_tokens=2000,
     ).strip()
-    cache = _cache_path(kol_id, day, resolved_db_path, bind_legacy=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(text, encoding="utf-8")
+    _write_cached_briefing(kol_id, day, resolved_db_path, text)
     return BriefingResult(text, cfg.name, day, beliefs, urls, cached=False)
