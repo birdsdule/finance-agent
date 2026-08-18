@@ -11,6 +11,7 @@ from distillation_kol import config
 from distillation_kol.automation import (
     DownloaderConfigError,
     DownloaderRetryableError,
+    MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistVideo,
     RunOutcome,
     RunStatus,
@@ -31,11 +32,12 @@ VIDEO_IDS = (
 )
 
 
-def _settings(tmp_path, *, maximum=3):
+def _settings(tmp_path, *, maximum=3, import_retry_limit=3):
     return config.load_automation_settings(
         {
             "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
             "DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN": str(maximum),
+            "DKOL_AUTOMATION_IMPORT_RETRY_LIMIT": str(import_retry_limit),
         },
         project_root=tmp_path,
     )
@@ -59,6 +61,7 @@ def _record(
     path=None,
     download_status=VideoStatus.DOWNLOADED,
     final_status=VideoStatus.COMPLETED,
+    import_attempts=0,
     import_job_id=None,
     retryable=False,
     error=None,
@@ -71,6 +74,7 @@ def _record(
         first_seen_at="2026-08-18T00:00:00+00:00",
         download_status=download_status,
         download_path=str(path) if path else None,
+        import_attempts=import_attempts,
         import_job_id=import_job_id,
         final_status=final_status,
         retryable=retryable,
@@ -115,12 +119,15 @@ class FakeDownloader:
         self.context = FakeContext()
         self.download_calls = []
         self.entered = 0
+        self.exit_error = None
 
     def __enter__(self):
         self.entered += 1
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        if self.exit_error is not None:
+            raise self.exit_error
         return False
 
     def download(self, entry):
@@ -255,6 +262,7 @@ def _assert_single_run_artifacts(settings, result):
     run_paths = list(settings.runs_dir.glob("*.json"))
     log_paths = list(settings.logs_dir.glob("*.log"))
     assert run_paths == [settings.runs_dir / f"{result.run_id}.json"]
+    assert not list(settings.runs_dir.glob("*.in-progress.json"))
     assert log_paths == [settings.logs_dir / f"{result.run_id}.log"]
     log_bytes = log_paths[0].read_bytes()
     log_text = log_bytes.decode("utf-8")
@@ -341,6 +349,30 @@ def test_first_real_run_downloads_only_newest_and_starts_import(monkeypatch, tmp
     assert state.videos[VIDEO_IDS[0]].processing_run_id is None
 
 
+def test_run_log_and_marker_exist_before_browser_work(monkeypatch, tmp_path):
+    settings = _settings(tmp_path)
+    downloader, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    observed = []
+
+    def inspect_started_artifacts(resolved):
+        logs = list(resolved.logs_dir.glob("*.log"))
+        markers = list(resolved.runs_dir.glob("*.in-progress.json"))
+        observed.append((logs, markers, logs[0].read_text(encoding="utf-8")))
+        return downloader
+
+    monkeypatch.setattr(daily, "ChromiumExtensionDownloader", inspect_started_artifacts)
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.NO_NEW_VIDEO
+    assert len(observed) == 1
+    logs, markers, log_text = observed[0]
+    assert logs == [settings.logs_dir / f"{result.run_id}.log"]
+    assert markers == [settings.runs_dir / f"{result.run_id}.in-progress.json"]
+    assert f"stage=run-started run_id={result.run_id}" in log_text
+    _assert_single_run_artifacts(settings, result)
+
+
 def test_completed_first_run_then_same_playlist_is_no_new(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(
@@ -412,6 +444,80 @@ def test_existing_download_is_reused_without_browser_download(monkeypatch, tmp_p
     assert result.downloaded_video_ids == (VIDEO_IDS[0],)
     assert downloader.download_calls == []
     assert imports.start_calls == [(str(existing.resolve()),)]
+
+
+def test_plain_downloaded_record_imports_before_failing_browser_factory(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.DOWNLOADED,
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    discovery_calls = []
+
+    async def fail_discovery(page, settings):
+        discovery_calls.append(page)
+        raise AssertionError("discovery must not run")
+
+    monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not start"),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert discovery_calls == []
+    assert imports.start_calls == [(str(downloaded.resolve()),)]
+    assert StateStore(settings).load().videos[VIDEO_IDS[0]].import_attempts == 1
+
+
+def test_browser_close_failure_leaves_download_for_prebrowser_import(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    downloader.exit_error = RuntimeError("browser context close failed")
+
+    failed = _run(settings, imports)
+
+    retained = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert failed.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert retained.final_status == VideoStatus.DOWNLOADED
+    assert retained.download_path and Path(retained.download_path).is_file()
+    assert imports.start_calls == []
+
+    downloader.exit_error = None
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not restart"),
+    )
+
+    recovered = _run(settings, imports)
+
+    assert recovered.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
+    assert imports.start_calls == [(str(Path(retained.download_path).resolve()),)]
+    assert StateStore(settings).load().videos[VIDEO_IDS[0]].import_attempts == 1
 
 
 def test_mixed_download_failure_continues_and_imports_successes(monkeypatch, tmp_path):
@@ -571,6 +677,7 @@ def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
     crashed = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert crashed.final_status == VideoStatus.DOWNLOADED
     assert crashed.import_job_id is None
+    assert crashed.import_attempts == 1
     assert len(imports.start_calls) == 1
 
     monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
@@ -582,6 +689,7 @@ def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
     assert len(imports.start_calls) == 1
     assert attached.import_job_id == "job-1"
     assert attached.final_status == VideoStatus.IMPORT_RUNNING
+    assert attached.import_attempts == 1
 
     imports.active_value = None
     imports.jobs["job-1"]["status"] = "completed"
@@ -591,6 +699,7 @@ def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
 
     completed = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert completed.final_status == VideoStatus.COMPLETED
+    assert completed.import_attempts == 1
     assert len(imports.start_calls) == 1
 
 
@@ -629,6 +738,50 @@ def test_crash_after_import_start_recovers_terminal_success_without_duplicate(
     assert record.final_status == VideoStatus.COMPLETED
 
 
+def test_crash_starting_final_allowed_attempt_recovers_job_without_increment(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path, import_retry_limit=3)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.DOWNLOADED,
+                import_attempts=2,
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    original_mark_import_running = daily._mark_import_running
+
+    def crash_before_state_marking(*args, **kwargs):
+        raise KeyboardInterrupt("simulated crash")
+
+    monkeypatch.setattr(daily, "_mark_import_running", crash_before_state_marking)
+    with pytest.raises(KeyboardInterrupt, match="simulated crash"):
+        _run(settings, imports)
+
+    crashed = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert crashed.import_attempts == 3
+    assert crashed.final_status == VideoStatus.DOWNLOADED
+    assert crashed.import_job_id is None
+
+    monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
+    recovered = _run(settings, imports)
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert recovered.outcome == RunOutcome.IMPORT_RUNNING
+    assert len(imports.start_calls) == 1
+    assert record.import_job_id == "job-1"
+    assert record.import_attempts == 3
+
+
 def test_recovered_terminal_failure_is_consumed_before_next_retry_job(
     monkeypatch,
     tmp_path,
@@ -665,6 +818,7 @@ def test_recovered_terminal_failure_is_consumed_before_next_retry_job(
     assert recovered.outcome == RunOutcome.COMPLETED_WITH_ERRORS
     assert recovered_record.import_job_id == "job-2"
     assert recovered_record.final_status == VideoStatus.IMPORT_RUNNING
+    assert recovered_record.import_attempts == 2
     assert recovered_record.consumed_import_job_ids == ("job-1",)
     assert retried.outcome == RunOutcome.IMPORT_RUNNING
     assert len(imports.start_calls) == 2
@@ -709,6 +863,89 @@ def test_pending_import_retry_absent_from_playlist_skips_browser_and_redownload(
     assert record.import_job_id == "job-1"
     assert record.final_status == VideoStatus.IMPORT_RUNNING
     assert record.consumed_import_job_ids == ("failed-job",)
+
+
+def test_failed_imports_stop_at_limit_then_discovery_processes_new_video(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path, import_retry_limit=3)
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    imports.quick_status = "failed"
+
+    first = _run(settings, imports)
+    second = _run(settings, imports)
+    third = _run(settings, imports)
+
+    exhausted = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert first.retryable is True
+    assert second.retryable is True
+    assert third.outcome == RunOutcome.COMPLETED_WITH_ERRORS
+    assert third.retryable is False
+    assert exhausted.import_attempts == 3
+    assert exhausted.retryable is False
+    assert "Import retry limit exhausted after 3 attempts." in exhausted.error
+    assert len(imports.start_calls) == 3
+    assert all(Path(call[0]).stem == VIDEO_IDS[0] for call in imports.start_calls)
+
+    async def discover_new_video(page, settings):
+        return _entries(VIDEO_IDS[1], VIDEO_IDS[0])
+
+    monkeypatch.setattr(daily, "discover_playlist_videos", discover_new_video)
+    imports.quick_status = "queued"
+
+    discovered = _run(settings, imports)
+
+    state = StateStore(settings).load()
+    assert discovered.selected_video_ids == (VIDEO_IDS[1],)
+    assert discovered.downloaded_video_ids == (VIDEO_IDS[1],)
+    assert downloader.download_calls == [VIDEO_IDS[0], VIDEO_IDS[1]]
+    assert len(imports.start_calls) == 4
+    assert [Path(path).stem for path in imports.start_calls[-1]] == [VIDEO_IDS[1]]
+    assert state.videos[VIDEO_IDS[0]].import_attempts == 3
+    assert state.videos[VIDEO_IDS[1]].import_attempts == 1
+
+
+def test_consumed_import_job_ids_keep_only_most_recent_entries(tmp_path):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    consumed = tuple(f"job-{index}" for index in range(MAX_CONSUMED_IMPORT_JOB_IDS))
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.IMPORT_RUNNING,
+                import_job_id=f"job-{MAX_CONSUMED_IMPORT_JOB_IDS}",
+                import_attempts=1,
+                consumed_import_job_ids=consumed,
+            )
+        },
+    )
+
+    daily._apply_import_status(
+        StateStore(settings),
+        job_id=f"job-{MAX_CONSUMED_IMPORT_JOB_IDS}",
+        status="failed",
+        file_entries=None,
+        error="decoder failed",
+        post_import_error=None,
+        completed_at="2026-08-18T01:00:00+00:00",
+        import_retry_limit=settings.import_retry_limit,
+    )
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert len(record.consumed_import_job_ids) == MAX_CONSUMED_IMPORT_JOB_IDS
+    assert record.consumed_import_job_ids == tuple(
+        f"job-{index}" for index in range(1, MAX_CONSUMED_IMPORT_JOB_IDS + 1)
+    )
 
 
 def test_pending_import_retry_batches_other_persisted_downloads(
@@ -1020,7 +1257,9 @@ def test_import_start_failure_retains_files_and_next_run_reuses_them(
     assert second.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
     assert downloader.download_calls == [VIDEO_IDS[0]]
     assert len(imports.start_calls) == 2
-    assert StateStore(settings).load().videos[VIDEO_IDS[0]].attempt_count == 2
+    completed = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert completed.attempt_count == 1
+    assert completed.import_attempts == 1
 
 
 @pytest.mark.parametrize(
@@ -1080,6 +1319,7 @@ def test_import_status_synchronization_updates_video_records(
     record = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert record.final_status == expected_status
     assert record.retryable is expected_retryable
+    assert record.import_attempts == 0
     if job_status in {"completed_with_errors", "failed"}:
         assert record.error == "explicit import error"
 
@@ -1349,6 +1589,72 @@ def test_run_records_are_immutable_and_include_full_result(monkeypatch, tmp_path
     assert payload["finished_at"] == first.finished_at
     assert payload["downloaded_video_ids"] == []
     assert payload["retryable"] is False
+
+
+def test_hard_abort_leaves_marker_and_next_run_reconciles_interrupted_record(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    real_finalize = daily._finalize_owned_run
+    interrupted = {}
+
+    def bypass_finalizer(result, resolved, **kwargs):
+        interrupted["run_id"] = result.run_id
+        marker = resolved.runs_dir / f"{result.run_id}.in-progress.json"
+        log = resolved.logs_dir / f"{result.run_id}.log"
+        assert marker.is_file()
+        assert "stage=run-started" in log.read_text(encoding="utf-8")
+        raise KeyboardInterrupt("simulated hard abort")
+
+    monkeypatch.setattr(daily, "_finalize_owned_run", bypass_finalizer)
+
+    with pytest.raises(KeyboardInterrupt, match="simulated hard abort"):
+        _run(settings, imports)
+
+    stale_run_id = interrupted["run_id"]
+    stale_marker = settings.runs_dir / f"{stale_run_id}.in-progress.json"
+    assert stale_marker.is_file()
+    assert not (settings.runs_dir / f"{stale_run_id}.json").exists()
+
+    monkeypatch.setattr(daily, "_finalize_owned_run", real_finalize)
+    current = _run(settings, imports)
+
+    reconciled = load_run_record(stale_run_id, settings)
+    assert reconciled.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert reconciled.status == RunStatus.FAILURE
+    assert reconciled.retryable is True
+    assert "interrupted retryable failure" in reconciled.errors[0]
+    assert reconciled.completed_at is not None
+    assert not stale_marker.exists()
+    assert (settings.runs_dir / f"{current.run_id}.json").is_file()
+    assert not list(settings.runs_dir.glob("*.in-progress.json"))
+    stale_log = (settings.logs_dir / f"{stale_run_id}.log").read_text(encoding="utf-8")
+    assert "stage=run-finished outcome=retryable_failure" in stale_log
+
+
+def test_marker_creation_failure_is_explicit_and_skips_browser(monkeypatch, tmp_path):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+
+    def fail_marker_creation(*args, **kwargs):
+        raise OSError("marker unavailable")
+
+    monkeypatch.setattr(daily, "save_in_progress_run_record", fail_marker_creation)
+    monkeypatch.setattr(
+        daily,
+        "ChromiumExtensionDownloader",
+        lambda settings: pytest.fail("browser must not start without a marker"),
+    )
+
+    result = _run(settings, imports)
+
+    assert result.outcome == RunOutcome.RETRYABLE_FAILURE
+    assert result.retryable is True
+    assert "marker unavailable" in result.errors[0]
+    assert load_run_record(result.run_id, settings).errors == result.errors
+    assert (settings.logs_dir / f"{result.run_id}.log").is_file()
 
 
 def test_corrupt_state_produces_explicit_failure_run_record(monkeypatch, tmp_path):

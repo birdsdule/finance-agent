@@ -19,6 +19,9 @@ from . import RunOutcome, RunStatus, VideoStatus
 
 STATE_VERSION = 1
 RUN_RECORD_VERSION = 1
+RUN_MARKER_VERSION = 1
+MAX_CONSUMED_IMPORT_JOB_IDS = 20
+RUN_MARKER_SUFFIX = ".in-progress.json"
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -47,6 +50,7 @@ class VideoRecord:
     download_status: VideoStatus = VideoStatus.DISCOVERED
     download_path: str | None = None
     attempt_count: int = 0
+    import_attempts: int = 0
     error: str | None = None
     import_job_id: str | None = None
     final_status: VideoStatus = VideoStatus.DISCOVERED
@@ -65,6 +69,7 @@ class VideoRecord:
             "download_status": self.download_status.value,
             "download_path": self.download_path,
             "attempt_count": self.attempt_count,
+            "import_attempts": self.import_attempts,
             "error": self.error,
             "import_job_id": self.import_job_id,
             "final_status": self.final_status.value,
@@ -72,7 +77,9 @@ class VideoRecord:
             "retryable": self.retryable,
             "updated_at": self.updated_at,
             "processing_run_id": self.processing_run_id,
-            "consumed_import_job_ids": list(self.consumed_import_job_ids),
+            "consumed_import_job_ids": list(
+                _bounded_consumed_import_job_ids(self.consumed_import_job_ids)
+            ),
         }
 
     @classmethod
@@ -81,6 +88,9 @@ class VideoRecord:
         attempt_count = _integer(payload, "attempt_count")
         if attempt_count < 0:
             raise ValueError("video record attempt_count must not be negative")
+        import_attempts = _integer(payload, "import_attempts", default=0)
+        if import_attempts < 0:
+            raise ValueError("video record import_attempts must not be negative")
         return cls(
             video_id=_string(payload, "video_id"),
             title=_string(payload, "title"),
@@ -89,6 +99,7 @@ class VideoRecord:
             download_status=_video_status(payload, "download_status"),
             download_path=_optional_string(payload, "download_path"),
             attempt_count=attempt_count,
+            import_attempts=import_attempts,
             error=_optional_string(payload, "error"),
             import_job_id=_optional_string(payload, "import_job_id"),
             final_status=_video_status(payload, "final_status"),
@@ -96,10 +107,12 @@ class VideoRecord:
             retryable=_boolean(payload, "retryable", default=False),
             updated_at=_optional_string(payload, "updated_at"),
             processing_run_id=_optional_string(payload, "processing_run_id"),
-            consumed_import_job_ids=_string_tuple(
-                payload,
-                "consumed_import_job_ids",
-                default=(),
+            consumed_import_job_ids=_bounded_consumed_import_job_ids(
+                _string_tuple(
+                    payload,
+                    "consumed_import_job_ids",
+                    default=(),
+                )
             ),
         )
 
@@ -232,6 +245,43 @@ class RunRecord:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class InProgressRunRecord:
+    run_id: str
+    started_at: str
+    playlist_url: str
+    status: str = "in_progress"
+    version: int = RUN_MARKER_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "playlist_url": self.playlist_url,
+            "status": self.status,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> InProgressRunRecord:
+        payload = _object(data, "automation in-progress run record")
+        version = _integer(payload, "version")
+        if version != RUN_MARKER_VERSION:
+            raise ValueError(
+                f"unsupported automation in-progress run record version: {version}"
+            )
+        status = _string(payload, "status")
+        if status != "in_progress":
+            raise ValueError("automation in-progress run record status is invalid")
+        return cls(
+            version=version,
+            run_id=_string(payload, "run_id"),
+            started_at=_string(payload, "started_at"),
+            playlist_url=_string(payload, "playlist_url"),
+            status=status,
+        )
+
+
 StateMutation = Callable[[AutomationState], AutomationState]
 
 
@@ -354,6 +404,81 @@ def save_run_record(
     return path
 
 
+def save_in_progress_run_record(
+    record: InProgressRunRecord,
+    settings: config.AutomationSettings | None = None,
+) -> Path:
+    resolved = _settings(settings)
+    path = _in_progress_run_record_path(resolved.runs_dir, record.run_id)
+    final_path = _run_record_path(resolved.runs_dir, record.run_id)
+    with advisory_file_lock(
+        _run_lock_path(resolved.runs_dir, record.run_id),
+        f"Timed out waiting for automation run marker lock {record.run_id!r}",
+    ):
+        if path.exists() or final_path.exists():
+            raise RunRecordAlreadyExistsError(
+                f"Automation run marker {record.run_id!r} already exists"
+            )
+        _atomic_write_json(path, record.to_dict())
+    return path
+
+
+def load_in_progress_run_record(
+    run_id: str,
+    settings: config.AutomationSettings | None = None,
+) -> InProgressRunRecord | None:
+    resolved = _settings(settings)
+    path = _in_progress_run_record_path(resolved.runs_dir, run_id)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        record = InProgressRunRecord.from_dict(payload)
+        if record.run_id != run_id:
+            raise ValueError(
+                f"automation run marker filename {run_id!r} does not match its record"
+            )
+        return record
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise AutomationStateError(f"Cannot read automation run marker {path}: {exc}") from exc
+
+
+def list_in_progress_run_ids(
+    settings: config.AutomationSettings | None = None,
+) -> tuple[str, ...]:
+    resolved = _settings(settings)
+    if not resolved.runs_dir.exists():
+        return ()
+    run_ids: list[str] = []
+    for path in sorted(resolved.runs_dir.glob(f"*{RUN_MARKER_SUFFIX}")):
+        run_id = path.name[: -len(RUN_MARKER_SUFFIX)]
+        _validate_run_id(run_id)
+        run_ids.append(run_id)
+    return tuple(run_ids)
+
+
+def remove_in_progress_run_record(
+    run_id: str,
+    settings: config.AutomationSettings | None = None,
+) -> None:
+    resolved = _settings(settings)
+    path = _in_progress_run_record_path(resolved.runs_dir, run_id)
+    with advisory_file_lock(
+        _run_lock_path(resolved.runs_dir, run_id),
+        f"Timed out waiting for automation run marker lock {run_id!r}",
+    ):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise AutomationStateError(
+                f"Cannot remove automation run marker {path}: {exc}"
+            ) from exc
+
+
 def _settings(
     settings: config.AutomationSettings | None,
 ) -> config.AutomationSettings:
@@ -433,6 +558,11 @@ def _youtube_playlist_id(url: str) -> str | None:
 def _run_record_path(runs_dir: Path, run_id: str) -> Path:
     _validate_run_id(run_id)
     return runs_dir / f"{run_id}.json"
+
+
+def _in_progress_run_record_path(runs_dir: Path, run_id: str) -> Path:
+    _validate_run_id(run_id)
+    return runs_dir / f"{run_id}{RUN_MARKER_SUFFIX}"
 
 
 def _run_lock_path(runs_dir: Path, run_id: str) -> Path:
@@ -528,9 +658,24 @@ def _string_tuple(
     return tuple(value)
 
 
+def _bounded_consumed_import_job_ids(job_ids: tuple[str, ...]) -> tuple[str, ...]:
+    unique_recent: list[str] = []
+    seen: set[str] = set()
+    for job_id in reversed(job_ids):
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        unique_recent.append(job_id)
+        if len(unique_recent) == MAX_CONSUMED_IMPORT_JOB_IDS:
+            break
+    return tuple(reversed(unique_recent))
+
+
 __all__ = [
     "AutomationState",
     "AutomationStateError",
+    "InProgressRunRecord",
+    "MAX_CONSUMED_IMPORT_JOB_IDS",
     "PlaylistStateMismatchError",
     "RunRecord",
     "RunRecordAlreadyExistsError",
@@ -538,8 +683,12 @@ __all__ = [
     "StateStore",
     "VideoRecord",
     "ensure_automation_directories",
+    "list_in_progress_run_ids",
+    "load_in_progress_run_record",
     "load_run_record",
     "load_state",
+    "remove_in_progress_run_record",
+    "save_in_progress_run_record",
     "save_run_record",
     "save_state",
 ]

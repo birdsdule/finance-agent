@@ -9,6 +9,7 @@ from distillation_kol import config
 from distillation_kol.automation import (
     AutomationState,
     AutomationStateError,
+    MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistStateMismatchError,
     RunOutcome,
     RunRecord,
@@ -57,6 +58,7 @@ def test_atomic_state_roundtrip_uses_configured_path(tmp_path, monkeypatch):
         download_status=VideoStatus.DOWNLOADED,
         download_path=r"C:\Downloads\dQw4w9WgXcQ_Daily update.mp4",
         attempt_count=2,
+        import_attempts=1,
         import_job_id="job-123",
         final_status=VideoStatus.IMPORT_RUNNING,
         updated_at="2026-08-18T02:02:00Z",
@@ -87,7 +89,39 @@ def test_atomic_state_roundtrip_uses_configured_path(tmp_path, monkeypatch):
     assert payload["version"] == 1
     assert payload["revision"] == 1
     assert payload["videos"][record.video_id]["attempt_count"] == 2
+    assert payload["videos"][record.video_id]["import_attempts"] == 1
     assert payload["videos"][record.video_id]["updated_at"] == "2026-08-18T02:02:00Z"
+
+
+def test_state_migrates_missing_import_attempts_and_bounds_consumed_jobs(tmp_path):
+    settings = _settings(tmp_path)
+    record = VideoRecord(
+        video_id="dQw4w9WgXcQ",
+        title="Daily update",
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        first_seen_at="2026-08-18T02:00:00Z",
+        consumed_import_job_ids=tuple(
+            f"job-{index}" for index in range(MAX_CONSUMED_IMPORT_JOB_IDS + 5)
+        ),
+    )
+    payload = AutomationState(
+        playlist_url=settings.playlist_url,
+        videos={record.video_id: record},
+    ).to_dict()
+    payload["videos"][record.video_id].pop("import_attempts")
+    payload["videos"][record.video_id]["consumed_import_job_ids"] = [
+        f"job-{index}" for index in range(MAX_CONSUMED_IMPORT_JOB_IDS + 5)
+    ]
+    settings.state_path.parent.mkdir(parents=True)
+    settings.state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = load_state(settings)
+
+    migrated = loaded.videos[record.video_id]
+    assert migrated.import_attempts == 0
+    assert migrated.consumed_import_job_ids == tuple(
+        f"job-{index}" for index in range(5, MAX_CONSUMED_IMPORT_JOB_IDS + 5)
+    )
 
 
 def test_state_functions_lazily_consume_automation_settings(tmp_path, monkeypatch):

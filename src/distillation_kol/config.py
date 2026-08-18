@@ -70,6 +70,7 @@ class AutomationSettings:
     kol_id: str
     playlist_scan_limit: int
     max_videos_per_run: int
+    import_retry_limit: int
     scheduler_task_name: str
     daily_start: time
     daily_end: time
@@ -261,6 +262,11 @@ def load_automation_settings(
         max_videos_per_run=_positive_int(
             environment,
             "DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN",
+            3,
+        ),
+        import_retry_limit=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_IMPORT_RETRY_LIMIT",
             3,
         ),
         scheduler_task_name=_nonempty_string(

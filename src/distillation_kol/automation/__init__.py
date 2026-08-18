@@ -49,6 +49,8 @@ class PlaylistVideo:
 from .state import (  # noqa: E402
     AutomationState,
     AutomationStateError,
+    InProgressRunRecord,
+    MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistStateMismatchError,
     RunRecord,
     RunRecordAlreadyExistsError,
@@ -78,6 +80,8 @@ __all__ = [
     "DownloaderRetryableError",
     "EdgeDownloader",
     "ExtensionInstallation",
+    "InProgressRunRecord",
+    "MAX_CONSUMED_IMPORT_JOB_IDS",
     "PlaylistVideo",
     "PlaylistStateMismatchError",
     "RunOutcome",

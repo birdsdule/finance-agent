@@ -23,6 +23,7 @@ def test_automation_settings_defaults_match_approved_schedule_and_paths(tmp_path
     assert settings.kol_id == "yt_blogger"
     assert settings.playlist_scan_limit == 10
     assert settings.max_videos_per_run == 3
+    assert settings.import_retry_limit == 3
     assert settings.scheduler_task_name == "DistillationKOL-YouTubeDaily"
     assert settings.daily_start == time(10, 0)
     assert settings.daily_end == time(14, 0)
@@ -43,6 +44,7 @@ def test_automation_settings_accept_valid_overrides(tmp_path):
             "DKOL_AUTOMATION_KOL_ID": "daily_video",
             "DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT": "25",
             "DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN": "5",
+            "DKOL_AUTOMATION_IMPORT_RETRY_LIMIT": "7",
             "DKOL_AUTOMATION_SCHEDULER_TASK_NAME": "Daily Video Import",
             "DKOL_AUTOMATION_DAILY_START": "08:05",
             "DKOL_AUTOMATION_DAILY_END": "17:45",
@@ -60,6 +62,7 @@ def test_automation_settings_accept_valid_overrides(tmp_path):
     assert settings.kol_id == "daily_video"
     assert settings.playlist_scan_limit == 25
     assert settings.max_videos_per_run == 5
+    assert settings.import_retry_limit == 7
     assert settings.scheduler_task_name == "Daily Video Import"
     assert settings.daily_start == time(8, 5)
     assert settings.daily_end == time(17, 45)
@@ -87,6 +90,7 @@ def test_automation_settings_report_malformed_integer(tmp_path):
     [
         "DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT",
         "DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN",
+        "DKOL_AUTOMATION_IMPORT_RETRY_LIMIT",
         "DKOL_AUTOMATION_REPEAT_MINUTES",
         "DKOL_AUTOMATION_PAGE_WAIT_SECONDS",
         "DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS",

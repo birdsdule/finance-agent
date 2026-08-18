@@ -28,6 +28,8 @@ from . import (
     ChromiumExtensionDownloader,
     DownloaderConfigError,
     DownloaderError,
+    InProgressRunRecord,
+    MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistVideo,
     RunOutcome,
     RunRecord,
@@ -38,7 +40,16 @@ from . import (
 )
 from .playlist import discover_playlist_videos, select_playlist_videos
 from .redaction import redact_credentials
-from .state import AutomationStateError, ensure_automation_directories, save_run_record
+from .state import (
+    AutomationStateError,
+    ensure_automation_directories,
+    list_in_progress_run_ids,
+    load_in_progress_run_record,
+    load_run_record,
+    remove_in_progress_run_record,
+    save_in_progress_run_record,
+    save_run_record,
+)
 
 _ACTIVE_IMPORT_STATUSES = {"queued", "running"}
 _TERMINAL_IMPORT_STATUSES = {"completed", "completed_with_errors", "failed"}
@@ -219,8 +230,22 @@ def run_youtube_daily(
     result: RunResult | None = None
     raised: BaseException | None = None
     traceback = None
+    log_created = False
+    marker_created = False
     try:
         try:
+            _create_run_log(run_id, started_at, resolved)
+            log_created = True
+            save_in_progress_run_record(
+                InProgressRunRecord(
+                    run_id=run_id,
+                    started_at=started_at,
+                    playlist_url=resolved.playlist_url,
+                ),
+                resolved,
+            )
+            marker_created = True
+            _reconcile_stale_run_markers(resolved, current_run_id=run_id)
             result = _run_locked(
                 run_id=run_id,
                 started_at=started_at,
@@ -229,8 +254,9 @@ def run_youtube_daily(
                 db_path=db_path,
             )
         except BaseException as exc:
-            raised = exc
-            traceback = exc.__traceback__
+            if not isinstance(exc, Exception):
+                raised = exc
+                traceback = exc.__traceback__
             result = RunResult(
                 run_id=run_id,
                 started_at=started_at,
@@ -242,7 +268,12 @@ def run_youtube_daily(
             )
         finally:
             if result is not None:
-                result = _finalize_owned_run(result, resolved)
+                result = _finalize_owned_run(
+                    result,
+                    resolved,
+                    log_created=log_created,
+                    marker_created=marker_created,
+                )
     finally:
         run_lock.__exit__(None, None, None)
     if raised is not None:
@@ -273,37 +304,37 @@ def _run_locked(
             progress.errors.extend(sync_errors)
             progress.retryable = sync_retryable
         state = store.load()
-        pending_import_retries = _pending_import_retries(state)
-        if not dry_run and pending_import_retries:
+        if not dry_run:
             pending = _merge_pending_records(
                 _downloaded_records(state),
-                pending_import_retries,
+                _pending_import_retries(state, settings.import_retry_limit),
             )
-            for video_id, _ in pending:
-                _append_unique(progress.downloaded, video_id)
-            import_outcome = _start_or_defer_import(
-                store=store,
-                pending=pending,
-                settings=settings,
-                db_path=db_path,
-                progress=progress,
-            )
-            if import_outcome is not None:
-                outcome, status = import_outcome
-                if progress.errors and outcome in {
-                    RunOutcome.COMPLETED,
-                    RunOutcome.DOWNLOADED_IMPORT_STARTED,
-                }:
-                    outcome = RunOutcome.COMPLETED_WITH_ERRORS
-                return _finish(
-                    run_id,
-                    started_at,
-                    settings,
-                    progress,
-                    outcome=outcome,
-                    status=status,
-                    retryable=progress.retryable,
+            if pending:
+                for video_id, _ in pending:
+                    _append_unique(progress.downloaded, video_id)
+                import_outcome = _start_or_defer_import(
+                    store=store,
+                    pending=pending,
+                    settings=settings,
+                    db_path=db_path,
+                    progress=progress,
                 )
+                if import_outcome is not None:
+                    outcome, status = import_outcome
+                    if progress.errors and outcome in {
+                        RunOutcome.COMPLETED,
+                        RunOutcome.DOWNLOADED_IMPORT_STARTED,
+                    }:
+                        outcome = RunOutcome.COMPLETED_WITH_ERRORS
+                    return _finish(
+                        run_id,
+                        started_at,
+                        settings,
+                        progress,
+                        outcome=outcome,
+                        status=status,
+                        retryable=progress.retryable,
+                    )
         first_state = state.last_known_video_id is None
         entries, selected, browser_error = _discover_and_download(
             store=store,
@@ -349,7 +380,7 @@ def _run_locked(
         pending_state = store.load()
         pending = _merge_pending_records(
             _downloaded_records(pending_state),
-            _pending_import_retries(pending_state),
+            _pending_import_retries(pending_state, settings.import_retry_limit),
         )
         for video_id, _ in pending:
             _append_unique(progress.downloaded, video_id)
@@ -577,6 +608,7 @@ def _prepare_download(
             download_status=VideoStatus.DOWNLOADING,
             download_path=str(reusable) if reusable is not None else None,
             attempt_count=(current.attempt_count if current else 0) + 1,
+            import_attempts=current.import_attempts if current else 0,
             error=None,
             import_job_id=None,
             final_status=VideoStatus.DOWNLOADING,
@@ -757,7 +789,7 @@ def _synchronize_import_jobs(
                 )
             file_entries = _job_file_entries(job)
             error = _job_error(job, status)
-            _apply_import_status(
+            failure_errors, failure_retryable = _apply_import_status(
                 store,
                 job_id=job_id,
                 status=status,
@@ -765,20 +797,18 @@ def _synchronize_import_jobs(
                 error=error,
                 post_import_error=_job_post_import_error(job),
                 completed_at=_job_finished_at(job),
+                import_retry_limit=settings.import_retry_limit,
             )
-            file_failure_errors = _job_file_failure_errors(job)
-            if status == "failed":
+            for failure_error in failure_errors:
+                _append_unique(errors, failure_error)
+            if status == "failed" and not failure_errors:
+                _append_unique(errors, error)
+            elif status == "completed_with_errors" and not failure_errors:
                 errors.append(error)
-                retryable = True
-            elif status == "completed_with_errors":
-                errors.append(error)
-                retryable = retryable or bool(file_failure_errors)
-            elif file_failure_errors:
-                errors.extend(file_failure_errors)
-                retryable = True
+            retryable = retryable or failure_retryable
         except Exception as exc:
             message = _safe_error(exc)
-            _apply_import_status(
+            failure_errors, failure_retryable = _apply_import_status(
                 store,
                 job_id=job_id,
                 status="failed",
@@ -786,9 +816,11 @@ def _synchronize_import_jobs(
                 error=message,
                 post_import_error=None,
                 completed_at=None,
+                import_retry_limit=settings.import_retry_limit,
             )
-            errors.append(message)
-            retryable = True
+            for failure_error in failure_errors or (message,):
+                _append_unique(errors, failure_error)
+            retryable = retryable or failure_retryable
     return errors, retryable
 
 
@@ -801,7 +833,11 @@ def _apply_import_status(
     error: str | None,
     post_import_error: str | None,
     completed_at: str | None,
-) -> None:
+    import_retry_limit: int,
+) -> tuple[tuple[str, ...], bool]:
+    failure_errors: list[str] = []
+    retryable_failures: list[bool] = []
+
     def mutation(state: AutomationState) -> AutomationState:
         videos = dict(state.videos)
         now = _utc_now().isoformat()
@@ -881,23 +917,36 @@ def _apply_import_status(
                     processing_run_id=None,
                 )
             else:
-                consumed_job_ids = record.consumed_import_job_ids
-                if job_id not in consumed_job_ids:
-                    consumed_job_ids = (*consumed_job_ids, job_id)
+                base_error = record_error or f"Import job {job_id} failed."
+                can_retry = record.import_attempts < import_retry_limit
+                final_error = (
+                    base_error
+                    if can_retry
+                    else _import_retry_exhausted_error(
+                        base_error,
+                        record.import_attempts,
+                    )
+                )
+                _append_unique(failure_errors, final_error)
+                retryable_failures.append(can_retry)
                 videos[video_id] = replace(
                     record,
                     download_status=VideoStatus.DOWNLOADED,
                     final_status=VideoStatus.FAILED,
-                    error=record_error or f"Import job {job_id} failed.",
+                    error=final_error,
                     completed_at=completed_at,
-                    retryable=True,
+                    retryable=can_retry,
                     updated_at=now,
                     processing_run_id=None,
-                    consumed_import_job_ids=consumed_job_ids,
+                    consumed_import_job_ids=_append_consumed_import_job_id(
+                        record.consumed_import_job_ids,
+                        job_id,
+                    ),
                 )
         return replace(state, videos=videos)
 
     store.update(mutation)
+    return tuple(failure_errors), any(retryable_failures)
 
 
 def _downloaded_records(state: AutomationState) -> list[tuple[str, str]]:
@@ -918,13 +967,17 @@ def _downloaded_records(state: AutomationState) -> list[tuple[str, str]]:
     return [(video_id, path) for _, video_id, path in candidates]
 
 
-def _pending_import_retries(state: AutomationState) -> list[tuple[str, str]]:
+def _pending_import_retries(
+    state: AutomationState,
+    import_retry_limit: int,
+) -> list[tuple[str, str]]:
     candidates: list[tuple[str, str, str]] = []
     for video_id, record in state.videos.items():
         if (
             record.download_status != VideoStatus.DOWNLOADED
             or record.final_status != VideoStatus.FAILED
             or not record.retryable
+            or record.import_attempts >= import_retry_limit
             or not record.download_path
             or (
                 record.import_job_id is not None
@@ -954,6 +1007,21 @@ def _merge_pending_records(
     return merged
 
 
+def _partition_import_start_eligibility(
+    state: AutomationState,
+    pending: list[tuple[str, str]],
+    import_retry_limit: int,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    eligible: list[tuple[str, str]] = []
+    exhausted: list[tuple[str, str]] = []
+    for item in pending:
+        record = state.videos[item[0]]
+        (eligible if record.import_attempts < import_retry_limit else exhausted).append(
+            item
+        )
+    return eligible, exhausted
+
+
 def _start_or_defer_import(
     *,
     store: StateStore,
@@ -975,7 +1043,12 @@ def _start_or_defer_import(
         progress.errors.append(message)
         progress.retryable = True
         if pending:
-            _mark_import_start_failed(store, pending, message)
+            _mark_import_start_failed(
+                store,
+                pending,
+                message,
+                import_retry_limit=settings.import_retry_limit,
+            )
         return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
 
     if recovered_video_ids:
@@ -989,7 +1062,10 @@ def _start_or_defer_import(
         synchronized_state = store.load()
         pending = _merge_pending_records(
             _downloaded_records(synchronized_state),
-            _pending_import_retries(synchronized_state),
+            _pending_import_retries(
+                synchronized_state,
+                settings.import_retry_limit,
+            ),
         )
         if not pending:
             recovered_statuses = {
@@ -997,7 +1073,13 @@ def _start_or_defer_import(
                 for video_id in recovered_video_ids
             }
             if VideoStatus.FAILED in recovered_statuses:
-                return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+                recovered_retryable = any(
+                    synchronized_state.videos[video_id].retryable
+                    for video_id in recovered_video_ids
+                )
+                if recovered_retryable:
+                    return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+                return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
             if VideoStatus.IMPORT_RUNNING in recovered_statuses:
                 return RunOutcome.IMPORT_RUNNING, RunStatus.DEFERRED
             if VideoStatus.COMPLETED_WITH_ERRORS in recovered_statuses:
@@ -1019,7 +1101,12 @@ def _start_or_defer_import(
         progress.errors.append(message)
         progress.retryable = True
         if pending:
-            _mark_import_start_failed(store, pending, message)
+            _mark_import_start_failed(
+                store,
+                pending,
+                message,
+                import_retry_limit=settings.import_retry_limit,
+            )
         return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
 
     if current is not None:
@@ -1041,6 +1128,18 @@ def _start_or_defer_import(
     if not pending:
         return None
 
+    pending, exhausted = _partition_import_start_eligibility(
+        store.load(),
+        pending,
+        settings.import_retry_limit,
+    )
+    if exhausted:
+        exhausted_errors = _mark_import_retries_exhausted(store, exhausted)
+        for exhausted_error in exhausted_errors:
+            _append_unique(progress.errors, exhausted_error)
+        if not pending:
+            return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
+
     paths = [path for _, path in pending]
     try:
         job = start_import_job(settings.kol_id, paths, db_path=db_path)
@@ -1054,6 +1153,7 @@ def _start_or_defer_import(
         if not matched:
             return RunOutcome.DEFERRED, RunStatus.DEFERRED
         progress.import_job_id = job["id"]
+        _increment_import_attempts(store, matched)
         _mark_import_running(store, matched, job["id"])
         if unmatched:
             return RunOutcome.DEFERRED, RunStatus.DEFERRED
@@ -1061,7 +1161,12 @@ def _start_or_defer_import(
         message = _safe_error(exc)
         progress.errors.append(message)
         progress.retryable = True
-        _mark_import_start_failed(store, pending, message)
+        _mark_import_start_failed(
+            store,
+            pending,
+            message,
+            import_retry_limit=settings.import_retry_limit,
+        )
         return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
 
     try:
@@ -1078,7 +1183,7 @@ def _start_or_defer_import(
                 raise RuntimeError(
                     f"Started import job has unsupported status {status!r}."
                 )
-            _apply_import_status(
+            failure_errors, failure_retryable = _apply_import_status(
                 store,
                 job_id=progress.import_job_id,
                 status=status,
@@ -1086,16 +1191,23 @@ def _start_or_defer_import(
                 error=_job_error(refreshed, status),
                 post_import_error=_job_post_import_error(refreshed),
                 completed_at=_job_finished_at(refreshed),
+                import_retry_limit=settings.import_retry_limit,
             )
             if status == "completed":
                 return RunOutcome.COMPLETED, RunStatus.SUCCESS
             if status == "completed_with_errors":
-                progress.errors.append(_job_error(refreshed, status))
-                progress.retryable = bool(_job_file_failure_errors(refreshed))
+                for failure_error in failure_errors or (
+                    _job_error(refreshed, status),
+                ):
+                    _append_unique(progress.errors, failure_error)
+                progress.retryable = progress.retryable or failure_retryable
                 return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
-            progress.errors.append(_job_error(refreshed, status))
-            progress.retryable = True
-            return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+            for failure_error in failure_errors or (_job_error(refreshed, status),):
+                _append_unique(progress.errors, failure_error)
+            progress.retryable = progress.retryable or failure_retryable
+            if failure_retryable:
+                return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+            return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
     except Exception as exc:
         progress.errors.append(_safe_error(exc))
         progress.retryable = True
@@ -1182,10 +1294,9 @@ def _mark_import_running(
     store.update(mutation)
 
 
-def _mark_import_start_failed(
+def _increment_import_attempts(
     store: StateStore,
     pending: list[tuple[str, str]],
-    error: str,
 ) -> None:
     video_ids = {video_id for video_id, _ in pending}
 
@@ -1196,12 +1307,76 @@ def _mark_import_start_failed(
             record = state.videos[video_id]
             videos[video_id] = replace(
                 record,
-                download_status=VideoStatus.DOWNLOADED,
-                import_job_id=None,
-                final_status=VideoStatus.DOWNLOADED,
+                import_attempts=record.import_attempts + 1,
+                updated_at=now,
+            )
+        return replace(state, videos=videos)
+
+    store.update(mutation)
+
+
+def _mark_import_retries_exhausted(
+    store: StateStore,
+    pending: list[tuple[str, str]],
+) -> tuple[str, ...]:
+    video_ids = {video_id for video_id, _ in pending}
+    errors: list[str] = []
+
+    def mutation(state: AutomationState) -> AutomationState:
+        videos = dict(state.videos)
+        now = _utc_now().isoformat()
+        for video_id in video_ids:
+            record = state.videos[video_id]
+            error = _import_retry_exhausted_error(
+                record.error or f"Import for video {video_id} did not complete.",
+                record.import_attempts,
+            )
+            _append_unique(errors, error)
+            videos[video_id] = replace(
+                record,
+                final_status=VideoStatus.FAILED,
                 error=error,
                 completed_at=None,
-                retryable=True,
+                retryable=False,
+                updated_at=now,
+                processing_run_id=None,
+            )
+        return replace(state, videos=videos)
+
+    store.update(mutation)
+    return tuple(errors)
+
+
+def _mark_import_start_failed(
+    store: StateStore,
+    pending: list[tuple[str, str]],
+    error: str,
+    *,
+    import_retry_limit: int,
+) -> None:
+    video_ids = {video_id for video_id, _ in pending}
+
+    def mutation(state: AutomationState) -> AutomationState:
+        videos = dict(state.videos)
+        now = _utc_now().isoformat()
+        for video_id in video_ids:
+            record = state.videos[video_id]
+            can_retry = record.import_attempts < import_retry_limit
+            final_error = (
+                error
+                if can_retry
+                else _import_retry_exhausted_error(error, record.import_attempts)
+            )
+            videos[video_id] = replace(
+                record,
+                download_status=VideoStatus.DOWNLOADED,
+                import_job_id=None,
+                final_status=(
+                    VideoStatus.DOWNLOADED if can_retry else VideoStatus.FAILED
+                ),
+                error=final_error,
+                completed_at=None,
+                retryable=can_retry,
                 updated_at=now,
                 processing_run_id=None,
             )
@@ -1279,17 +1454,6 @@ def _job_error(job: dict[str, Any], status: str) -> str:
     return f"Import job {job.get('id', '<unknown>')} finished with status {status}."
 
 
-def _job_file_failure_errors(job: dict[str, Any]) -> list[str]:
-    messages: list[str] = []
-    for item in _job_file_entries(job).values():
-        if str(item.get("status", "")).casefold() != "failed":
-            continue
-        raw_error = item.get("error")
-        if isinstance(raw_error, str) and raw_error.strip():
-            messages.append(_safe_error(raw_error))
-    return messages
-
-
 def _job_post_import_error(job: dict[str, Any]) -> str | None:
     raw_errors = job.get("errors")
     if not isinstance(raw_errors, list):
@@ -1362,9 +1526,16 @@ def _finish(
 def _finalize_owned_run(
     result: RunResult,
     settings: config.AutomationSettings,
+    *,
+    log_created: bool,
+    marker_created: bool,
 ) -> RunResult:
     try:
-        _save_run_log(result, settings)
+        if not log_created:
+            raise AutomationStateError(
+                f"Run log {result.run_id!r} was not created at run start."
+            )
+        _append_run_log(result, settings)
     except Exception as exc:
         result = replace(
             result,
@@ -1383,34 +1554,101 @@ def _finalize_owned_run(
             errors=(*result.errors, _safe_error(exc)),
             retryable=True,
         )
+    if marker_created:
+        try:
+            remove_in_progress_run_record(result.run_id, settings)
+        except Exception as exc:
+            return replace(
+                result,
+                outcome=RunOutcome.RETRYABLE_FAILURE,
+                status=RunStatus.FAILURE,
+                errors=(*result.errors, _safe_error(exc)),
+                retryable=True,
+            )
     return result
 
 
-def _save_run_log(
-    result: RunResult,
+def _create_run_log(
+    run_id: str,
+    started_at: str,
     settings: config.AutomationSettings,
 ) -> Path:
     settings.logs_dir.mkdir(parents=True, exist_ok=True)
+    path = settings.logs_dir / f"{run_id}.log"
+    encoded = (
+        f"timestamp={started_at} stage=run-started run_id={run_id}\n"
+    ).encode("utf-8")
+    with path.open("xb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path
+
+
+def _append_run_log(
+    result: RunResult,
+    settings: config.AutomationSettings,
+) -> Path:
     path = settings.logs_dir / f"{result.run_id}.log"
+    if not path.is_file():
+        raise AutomationStateError(f"Run log {path} is missing.")
     lines = [
-        f"timestamp={result.started_at} stage=run-started run_id={result.run_id}",
         (
             f"timestamp={result.finished_at} stage=run-finished "
             f"outcome={result.outcome.value} status={result.status.value} "
             f"retryable={str(result.retryable).lower()}"
-        ),
+        )
     ]
     lines.extend(
         f"timestamp={result.finished_at} stage=error error={_safe_error(error)}"
         for error in result.errors
     )
     encoded = ("\n".join(lines) + "\n").encode("utf-8")
-    bounded = encoded[:RUN_LOG_MAX_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
-    with path.open("xb") as handle:
+    available = max(0, RUN_LOG_MAX_BYTES - path.stat().st_size)
+    bounded = encoded[:available].decode("utf-8", errors="ignore").encode("utf-8")
+    with path.open("ab") as handle:
         handle.write(bounded)
         handle.flush()
         os.fsync(handle.fileno())
     return path
+
+
+def _reconcile_stale_run_markers(
+    settings: config.AutomationSettings,
+    *,
+    current_run_id: str,
+) -> None:
+    for run_id in list_in_progress_run_ids(settings):
+        if run_id == current_run_id:
+            continue
+        if load_run_record(run_id, settings) is not None:
+            remove_in_progress_run_record(run_id, settings)
+            continue
+        marker = load_in_progress_run_record(run_id, settings)
+        if marker is None:
+            continue
+        message = (
+            "Previous automation process ended before finalization; "
+            "reconciled as an interrupted retryable failure."
+        )
+        result = RunResult(
+            run_id=marker.run_id,
+            started_at=marker.started_at,
+            finished_at=_utc_now().isoformat(),
+            outcome=RunOutcome.RETRYABLE_FAILURE,
+            status=RunStatus.FAILURE,
+            errors=(message,),
+            retryable=True,
+        )
+        try:
+            _append_run_log(result, settings)
+        except Exception as exc:
+            result = replace(
+                result,
+                errors=(*result.errors, _safe_error(exc)),
+            )
+        save_run_record(result.to_run_record(marker.playlist_url), settings)
+        remove_in_progress_run_record(run_id, settings)
 
 
 def _downloader_error(error: DownloaderError) -> str:
@@ -1464,6 +1702,20 @@ def _safe_error(error: object) -> str:
 def _append_unique(values: list[str], value: str) -> None:
     if value not in values:
         values.append(value)
+
+
+def _append_consumed_import_job_id(
+    job_ids: tuple[str, ...],
+    job_id: str,
+) -> tuple[str, ...]:
+    recent = tuple(existing for existing in job_ids if existing != job_id) + (job_id,)
+    return recent[-MAX_CONSUMED_IMPORT_JOB_IDS:]
+
+
+def _import_retry_exhausted_error(error: str, attempts: int) -> str:
+    if "Import retry limit exhausted after" in error:
+        return error
+    return f"{error} Import retry limit exhausted after {attempts} attempts."
 
 
 def _utc_now() -> datetime:
