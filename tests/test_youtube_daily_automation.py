@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -20,7 +23,15 @@ from distillation_kol.automation import (
     VideoStatus,
 )
 from distillation_kol.automation import youtube_daily as daily
-from distillation_kol.automation.state import load_run_record
+from distillation_kol.automation.launch_handoff import (
+    LaunchMarker,
+    load_launch_marker,
+    save_launch_marker,
+)
+from distillation_kol.automation.state import (
+    load_in_progress_run_record,
+    load_run_record,
+)
 
 BASE = "ZZZZZZZZZZZ"
 VIDEO_IDS = (
@@ -295,6 +306,49 @@ def test_lock_already_held_returns_without_browser_or_state(monkeypatch, tmp_pat
     assert result.status == RunStatus.ALREADY_RUNNING
     assert not settings.state_path.exists()
     assert not settings.runs_dir.exists()
+
+
+def test_child_clears_matching_launch_marker_after_persisting_run_marker(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    token = uuid.uuid4().hex
+    save_launch_marker(
+        LaunchMarker(
+            token=token,
+            child_pid=os.getpid(),
+            created_at=datetime.now(timezone.utc).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "dkol.db").resolve()),
+        ),
+        settings,
+    )
+    observed = {}
+
+    def run_locked(*, run_id, started_at, dry_run, settings, db_path):
+        observed["launch_marker"] = load_launch_marker(settings)
+        observed["run_marker"] = load_in_progress_run_record(run_id, settings)
+        return daily.RunResult(
+            run_id=run_id,
+            started_at=started_at,
+            finished_at=daily._utc_now().isoformat(),
+            outcome=RunOutcome.NO_NEW_VIDEO,
+            status=RunStatus.SUCCESS,
+        )
+
+    monkeypatch.setattr(daily, "_run_locked", run_locked)
+
+    result = daily.run_youtube_daily(
+        settings=settings,
+        db_path=tmp_path / "dkol.db",
+        launch_token=token,
+    )
+
+    assert observed["launch_marker"] is None
+    assert observed["run_marker"].pid == os.getpid()
+    assert load_launch_marker(settings) is None
+    assert result.outcome == RunOutcome.NO_NEW_VIDEO
 
 
 def test_first_dry_run_discovers_newest_without_state_mutation(monkeypatch, tmp_path):

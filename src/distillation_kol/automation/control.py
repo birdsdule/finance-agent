@@ -15,6 +15,16 @@ from typing import Any, Callable
 from .. import config
 from ..file_lock import advisory_file_lock
 from ..import_center import latest_job
+from .launch_handoff import (
+    LAUNCH_STARTUP_GRACE_SECONDS,
+    LAUNCH_TOKEN_ENV,
+    LaunchMarker,
+    LaunchMarkerError,
+    launch_lock_path,
+    load_launch_marker,
+    remove_launch_marker,
+    save_launch_marker,
+)
 from .redaction import redact_credentials
 from .scheduler import ScheduledTaskStatus, get_scheduled_task_status
 from .state import (
@@ -29,6 +39,11 @@ from .state import (
 )
 
 ProcessLauncher = Callable[..., Any]
+_EXPECTED_LAUNCH_COMMAND = (
+    "distillation_kol.cli",
+    "automate",
+    "youtube-daily",
+)
 
 
 class AutomationLaunchError(RuntimeError):
@@ -135,6 +150,7 @@ def launch_youtube_daily_process(
     python = str(
         Path(sys.executable if executable is None else executable).expanduser().resolve()
     )
+    resolved_db_path = config.resolve_db_path(db_path)
     argv = (
         python,
         "-m",
@@ -142,11 +158,11 @@ def launch_youtube_daily_process(
         "automate",
         "youtube-daily",
         "--db",
-        str(config.resolve_db_path(db_path)),
+        str(resolved_db_path),
     )
 
     with advisory_file_lock(
-        resolved.root / ".youtube-daily-launch.lock",
+        launch_lock_path(resolved),
         "Timed out waiting to launch YouTube automation",
     ):
         active_run = load_latest_in_progress_run_record(resolved)
@@ -155,6 +171,7 @@ def launch_youtube_daily_process(
             and active_run.pid is not None
             and _pid_running(active_run.pid)
         ):
+            _discard_launch_marker(resolved)
             return AutomationLaunch(
                 launched=False,
                 pid=active_run.pid,
@@ -173,6 +190,7 @@ def launch_youtube_daily_process(
         try:
             coordinator_lock.__enter__()
         except TimeoutError:
+            _discard_launch_marker(resolved)
             return AutomationLaunch(
                 launched=False,
                 pid=active_run.pid if active_run is not None else None,
@@ -189,6 +207,22 @@ def launch_youtube_daily_process(
         else:
             coordinator_lock.__exit__(None, None, None)
 
+        launch_marker = _load_or_discard_launch_marker(resolved)
+        if launch_marker is not None:
+            if _launch_marker_is_active(
+                launch_marker,
+                now=datetime.now(timezone.utc),
+            ):
+                return AutomationLaunch(
+                    launched=False,
+                    pid=launch_marker.child_pid,
+                    argv=argv,
+                    cwd=cwd,
+                    log_path=None,
+                    reason="launch_marker",
+                )
+            _discard_launch_marker(resolved)
+
         launch_id = (
             datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             + "-"
@@ -201,10 +235,15 @@ def launch_youtube_daily_process(
             raise AutomationLaunchError(
                 f"Cannot open the automation launch log: {safe_error_message(exc)}"
             ) from exc
+        launch_token = uuid.uuid4().hex
         kwargs: dict[str, Any] = {
             "cwd": str(cwd),
             "stdout": log_handle,
             "stderr": subprocess.STDOUT,
+            "env": {
+                **os.environ,
+                LAUNCH_TOKEN_ENV: launch_token,
+            },
         }
         if os.name == "nt":
             kwargs["creationflags"] = (
@@ -224,9 +263,27 @@ def launch_youtube_daily_process(
             log_handle.close()
         pid = getattr(process, "pid", None)
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            _stop_unhanded_process(process)
             raise AutomationLaunchError(
                 "Detached YouTube automation launched without a valid process ID."
             )
+        try:
+            save_launch_marker(
+                LaunchMarker(
+                    token=launch_token,
+                    child_pid=pid,
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                    expected_command=_EXPECTED_LAUNCH_COMMAND,
+                    expected_db=str(resolved_db_path),
+                ),
+                resolved,
+            )
+        except LaunchMarkerError as exc:
+            _stop_unhanded_process(process)
+            _discard_launch_marker(resolved)
+            raise AutomationLaunchError(
+                f"Cannot persist the automation launch handoff: {safe_error_message(exc)}"
+            ) from exc
         return AutomationLaunch(
             launched=True,
             pid=pid,
@@ -275,6 +332,53 @@ def _latest_video(state: AutomationState) -> VideoRecord | None:
         ),
         default=None,
     )
+
+
+def _load_or_discard_launch_marker(
+    settings: config.AutomationSettings,
+) -> LaunchMarker | None:
+    try:
+        return load_launch_marker(settings)
+    except LaunchMarkerError:
+        _discard_launch_marker(settings)
+        return None
+
+
+def _discard_launch_marker(settings: config.AutomationSettings) -> None:
+    try:
+        remove_launch_marker(settings)
+    except LaunchMarkerError as exc:
+        raise AutomationLaunchError(
+            f"Cannot clear the automation launch handoff: {safe_error_message(exc)}"
+        ) from exc
+
+
+def _launch_marker_is_active(
+    marker: LaunchMarker,
+    *,
+    now: datetime,
+) -> bool:
+    created_at = datetime.fromisoformat(marker.created_at)
+    age_seconds = (
+        now.astimezone(timezone.utc) - created_at.astimezone(timezone.utc)
+    ).total_seconds()
+    return (
+        0 <= age_seconds <= LAUNCH_STARTUP_GRACE_SECONDS
+        and _pid_running(marker.child_pid)
+    )
+
+
+def _stop_unhanded_process(process: Any) -> None:
+    terminate = getattr(process, "terminate", None)
+    if not callable(terminate):
+        return
+    try:
+        terminate()
+        wait = getattr(process, "wait", None)
+        if callable(wait):
+            wait(timeout=5)
+    except Exception:
+        return
 
 
 def _pid_running(pid: int) -> bool:

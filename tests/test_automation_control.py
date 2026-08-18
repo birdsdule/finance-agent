@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +24,14 @@ from distillation_kol.automation import (
     VideoStatus,
 )
 from distillation_kol.automation import control
+from distillation_kol.automation.launch_handoff import (
+    LAUNCH_STARTUP_GRACE_SECONDS,
+    LAUNCH_TOKEN_ENV,
+    LaunchMarker,
+    launch_marker_path,
+    load_launch_marker,
+    save_launch_marker,
+)
 from distillation_kol.automation.state import (
     save_in_progress_run_record,
     save_run_record,
@@ -127,10 +138,11 @@ def test_status_contains_independent_component_failures(tmp_path, monkeypatch):
     assert all("secret" not in error.message for error in status.errors)
 
 
-def test_launch_uses_argv_absolute_cwd_log_and_detached_options(tmp_path):
+def test_launch_uses_argv_absolute_cwd_log_and_detached_options(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     selected_db = tmp_path / "selected.db"
     calls = []
+    monkeypatch.setenv("DKOL_TEST_SECRET", "do-not-persist")
 
     def launcher(args, **kwargs):
         calls.append((args, kwargs))
@@ -162,12 +174,116 @@ def test_launch_uses_argv_absolute_cwd_log_and_detached_options(tmp_path):
     assert kwargs["stdout"].name == str(launched.log_path)
     assert kwargs["stdout"].closed is True
     assert kwargs["stderr"] == subprocess.STDOUT
+    marker = load_launch_marker(settings)
+    assert marker is not None
+    assert marker.child_pid == 4321
+    assert len(marker.token) == 32
+    assert datetime.fromisoformat(marker.created_at).tzinfo is not None
+    assert marker.expected_command == (
+        "distillation_kol.cli",
+        "automate",
+        "youtube-daily",
+    )
+    assert marker.expected_db == str(selected_db.resolve())
+    assert kwargs["env"][LAUNCH_TOKEN_ENV] == marker.token
+    marker_text = launch_marker_path(settings).read_text(encoding="utf-8")
+    assert "do-not-persist" not in marker_text
     if os.name == "nt":
         assert kwargs["creationflags"] & subprocess.DETACHED_PROCESS
         assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
     else:
         assert kwargs["start_new_session"] is True
+
+
+def test_concurrent_launches_spawn_exactly_one_process(tmp_path):
+    settings = _settings(tmp_path)
+    start = threading.Barrier(3)
+    calls_lock = threading.Lock()
+    popen_calls = 0
+
+    def launcher(args, **kwargs):
+        nonlocal popen_calls
+        with calls_lock:
+            popen_calls += 1
+        return SimpleNamespace(pid=os.getpid())
+
+    def launch():
+        start.wait()
+        return control.launch_youtube_daily_process(
+            settings,
+            launcher=launcher,
+            working_directory=tmp_path,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(launch) for _ in range(2)]
+        start.wait()
+        results = [future.result(timeout=5) for future in futures]
+
+    assert popen_calls == 1
+    assert sorted(result.launched for result in results) == [False, True]
+    not_launched = next(result for result in results if not result.launched)
+    assert not_launched.reason == "launch_marker"
+    assert not_launched.pid == os.getpid()
+
+
+def test_launch_replaces_stale_marker_even_when_pid_was_reused(tmp_path):
+    settings = _settings(tmp_path)
+    stale_token = "a" * 32
+    save_launch_marker(
+        LaunchMarker(
+            token=stale_token,
+            child_pid=os.getpid(),
+            created_at=(
+                datetime.now(timezone.utc)
+                - timedelta(seconds=LAUNCH_STARTUP_GRACE_SECONDS + 1)
+            ).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "old.db").resolve()),
+        ),
+        settings,
+    )
+
+    launched = control.launch_youtube_daily_process(
+        settings,
+        launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+        working_directory=tmp_path,
+    )
+
+    marker = load_launch_marker(settings)
+    assert launched.launched is True
+    assert marker is not None
+    assert marker.token != stale_token
+    assert marker.child_pid == 4321
+
+
+def test_launch_replaces_fresh_marker_for_dead_child(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    dead_token = "b" * 32
+    save_launch_marker(
+        LaunchMarker(
+            token=dead_token,
+            child_pid=987654,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "old.db").resolve()),
+        ),
+        settings,
+    )
+    monkeypatch.setattr(control, "_pid_running", lambda pid: pid != 987654)
+
+    launched = control.launch_youtube_daily_process(
+        settings,
+        launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+        working_directory=tmp_path,
+    )
+
+    marker = load_launch_marker(settings)
+    assert launched.launched is True
+    assert marker is not None
+    assert marker.token != dead_token
+    assert marker.child_pid == 4321
 
 
 def test_launch_does_not_duplicate_live_active_marker(tmp_path):
@@ -179,6 +295,16 @@ def test_launch_does_not_duplicate_live_active_marker(tmp_path):
         pid=os.getpid(),
     )
     save_in_progress_run_record(marker, settings)
+    save_launch_marker(
+        LaunchMarker(
+            token="d" * 32,
+            child_pid=os.getpid(),
+            created_at=datetime.now(timezone.utc).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "selected.db").resolve()),
+        ),
+        settings,
+    )
 
     launched = control.launch_youtube_daily_process(
         settings,
@@ -190,6 +316,7 @@ def test_launch_does_not_duplicate_live_active_marker(tmp_path):
     assert launched.reason == "active_marker"
     assert launched.pid == os.getpid()
     assert launched.active_run == marker
+    assert load_launch_marker(settings) is None
 
 
 def test_launch_does_not_duplicate_held_coordinator_lock(tmp_path, monkeypatch):
@@ -217,6 +344,19 @@ def test_launch_does_not_duplicate_held_coordinator_lock(tmp_path, monkeypatch):
 
 def test_launch_failure_is_safe_and_keeps_diagnostic_log(tmp_path):
     settings = _settings(tmp_path)
+    save_launch_marker(
+        LaunchMarker(
+            token="c" * 32,
+            child_pid=os.getpid(),
+            created_at=(
+                datetime.now(timezone.utc)
+                - timedelta(seconds=LAUNCH_STARTUP_GRACE_SECONDS + 1)
+            ).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "old.db").resolve()),
+        ),
+        settings,
+    )
 
     def fail(args, **kwargs):
         raise OSError("token=secret process unavailable")
@@ -233,3 +373,4 @@ def test_launch_failure_is_safe_and_keeps_diagnostic_log(tmp_path):
     logs = list(settings.logs_dir.glob("manual-launch-*.log"))
     assert len(logs) == 1
     assert logs[0].is_file()
+    assert load_launch_marker(settings) is None

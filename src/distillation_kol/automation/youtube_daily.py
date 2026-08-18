@@ -38,6 +38,7 @@ from . import (
     VideoRecord,
     VideoStatus,
 )
+from .launch_handoff import LAUNCH_TOKEN_ENV, clear_matching_launch_marker
 from .playlist import discover_playlist_videos, select_playlist_videos
 from .redaction import redact_credentials
 from .state import (
@@ -181,11 +182,17 @@ def run_youtube_daily(
     settings: config.AutomationSettings | None = None,
     db_path: str | Path | None = None,
     lock_timeout_seconds: float = 0.25,
+    launch_token: str | None = None,
 ) -> RunResult:
     """Run one locked discovery/download/import cycle."""
     started = _utc_now()
     run_id = _new_run_id(started)
     started_at = started.isoformat()
+    launch_token = (
+        os.environ.get(LAUNCH_TOKEN_ENV)
+        if launch_token is None
+        else launch_token
+    )
     try:
         resolved = (
             config.load_automation_settings() if settings is None else settings
@@ -246,6 +253,7 @@ def run_youtube_daily(
                 resolved,
             )
             marker_created = True
+            _clear_launch_handoff(resolved, launch_token)
             _reconcile_stale_run_markers(resolved, current_run_id=run_id)
             result = _run_locked(
                 run_id=run_id,
@@ -276,6 +284,7 @@ def run_youtube_daily(
                     marker_created=marker_created,
                 )
     finally:
+        _clear_launch_handoff(resolved, launch_token)
         run_lock.__exit__(None, None, None)
     if raised is not None:
         raise raised.with_traceback(traceback)
@@ -1685,6 +1694,14 @@ def _reconcile_stale_run_markers(
 
 def _downloader_error(error: DownloaderError) -> str:
     return _safe_error(f"{error.code}: {error}")
+
+
+def _clear_launch_handoff(
+    settings: config.AutomationSettings,
+    launch_token: str | None,
+) -> None:
+    with suppress(Exception):
+        clear_matching_launch_marker(settings, launch_token)
 
 
 def _safe_error(error: object) -> str:
