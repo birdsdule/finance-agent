@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 
 import pytest
 
@@ -29,6 +30,8 @@ def _record(
     download_status=VideoStatus.DISCOVERED,
     final_status=VideoStatus.DISCOVERED,
     retryable=False,
+    download_path=None,
+    updated_at=None,
 ):
     return VideoRecord(
         video_id=video_id,
@@ -36,8 +39,10 @@ def _record(
         url=f"https://www.youtube.com/watch?v={video_id}",
         first_seen_at="2026-08-18T00:00:00Z",
         download_status=download_status,
+        download_path=download_path,
         final_status=final_status,
         retryable=retryable,
+        updated_at=updated_at,
     )
 
 
@@ -117,6 +122,8 @@ def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
         {
             "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
             "DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT": "2",
+            "DKOL_AUTOMATION_PAGE_WAIT_SECONDS": "45",
+            "DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS": "75",
         },
         project_root=tmp_path,
     )
@@ -133,10 +140,12 @@ def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
 
     assert page.goto_call[0] == settings.playlist_url
     assert page.goto_call[1]["wait_until"] == "domcontentloaded"
+    assert page.goto_call[1]["timeout"] == 45_000
     assert [call[0] for call in page.wait_calls] == [
         MAIN_CONTENT_SELECTOR,
         WATCH_LINK_SELECTOR,
     ]
+    assert [call[1]["timeout"] for call in page.wait_calls] == [75_000, 75_000]
     assert page.extract_selector == WATCH_LINK_SELECTOR
     assert [entry.video_id for entry in entries] == ["AAAAAAAAAAA", "BBBBBBBBBBB"]
 
@@ -270,3 +279,109 @@ def test_status_filtering_skips_active_or_finished_and_allows_explicit_retry():
     selected = select_playlist_videos(entries, state, max_videos=3)
 
     assert [video.video_id for video in selected] == ["FFFFFFFFFFF", "AAAAAAAAAAA"]
+
+
+def test_active_downloading_is_excluded_but_stale_download_is_recovered(tmp_path):
+    entries = [
+        _video("AAAAAAAAAAA", 0),
+        _video("BBBBBBBBBBB", 1),
+    ]
+    state = AutomationState(
+        playlist_url="https://www.youtube.com/playlist?list=PL123",
+        last_known_video_id="BBBBBBBBBBB",
+        videos={
+            "AAAAAAAAAAA": _record(
+                "AAAAAAAAAAA",
+                download_status=VideoStatus.DOWNLOADING,
+                updated_at="2026-08-18T09:45:00Z",
+            ),
+            "BBBBBBBBBBB": _record(
+                "BBBBBBBBBBB",
+                download_status=VideoStatus.DOWNLOADING,
+                updated_at="2026-08-18T09:29:59Z",
+            ),
+        },
+    )
+    settings = config.load_automation_settings(
+        {
+            "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
+            "DKOL_AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS": "1800",
+        },
+        project_root=tmp_path,
+    )
+
+    selected = select_playlist_videos(
+        entries,
+        state,
+        settings,
+        now=datetime(2026, 8, 18, 10, 0, tzinfo=timezone.utc),
+    )
+
+    assert [video.video_id for video in selected] == ["BBBBBBBBBBB"]
+
+
+def test_active_import_is_excluded_even_when_its_timestamp_is_old(tmp_path):
+    entry = _video("AAAAAAAAAAA", 0)
+    state = AutomationState(
+        playlist_url="https://www.youtube.com/playlist?list=PL123",
+        last_known_video_id=entry.video_id,
+        videos={
+            entry.video_id: _record(
+                entry.video_id,
+                download_status=VideoStatus.DOWNLOADED,
+                download_path=str(tmp_path / "existing.mp4"),
+                final_status=VideoStatus.IMPORT_RUNNING,
+                updated_at="2026-08-17T00:00:00Z",
+            )
+        },
+    )
+
+    selected = select_playlist_videos(
+        [entry],
+        state,
+        max_videos=3,
+        now=datetime(2026, 8, 18, 10, 0, tzinfo=timezone.utc),
+    )
+
+    assert selected == []
+
+
+def test_downloaded_file_at_boundary_is_selected_for_import_resume(tmp_path):
+    downloaded = tmp_path / "AAAAAAAAAAA_Daily update.mp4"
+    downloaded.write_bytes(b"already downloaded")
+    entry = _video("AAAAAAAAAAA", 0)
+    state = AutomationState(
+        playlist_url="https://www.youtube.com/playlist?list=PL123",
+        last_known_video_id=entry.video_id,
+        videos={
+            entry.video_id: _record(
+                entry.video_id,
+                download_status=VideoStatus.DOWNLOADED,
+                download_path=str(downloaded),
+            )
+        },
+    )
+
+    selected = select_playlist_videos([entry], state, max_videos=3)
+
+    assert selected == [entry]
+
+
+def test_retryable_failure_at_boundary_remains_selectable():
+    entry = _video("AAAAAAAAAAA", 0)
+    state = AutomationState(
+        playlist_url="https://www.youtube.com/playlist?list=PL123",
+        last_known_video_id=entry.video_id,
+        videos={
+            entry.video_id: _record(
+                entry.video_id,
+                download_status=VideoStatus.FAILED,
+                final_status=VideoStatus.FAILED,
+                retryable=True,
+            )
+        },
+    )
+
+    selected = select_playlist_videos([entry], state, max_videos=3)
+
+    assert selected == [entry]

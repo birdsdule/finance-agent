@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Protocol, TypedDict
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
@@ -109,21 +111,20 @@ async def discover_playlist_videos(
 ) -> list[PlaylistVideo]:
     """Open the configured playlist and extract its newest entries."""
     resolved = config.load_automation_settings() if settings is None else settings
-    timeout_ms = resolved.page_wait_seconds * 1000
     await page.goto(
         resolved.playlist_url,
         wait_until="domcontentloaded",
-        timeout=timeout_ms,
+        timeout=resolved.page_wait_seconds * 1000,
     )
     await page.wait_for_selector(
         MAIN_CONTENT_SELECTOR,
         state="attached",
-        timeout=timeout_ms,
+        timeout=resolved.selector_wait_seconds * 1000,
     )
     await page.wait_for_selector(
         WATCH_LINK_SELECTOR,
         state="attached",
-        timeout=timeout_ms,
+        timeout=resolved.selector_wait_seconds * 1000,
     )
     anchors = await page.eval_on_selector_all(
         WATCH_LINK_SELECTOR,
@@ -143,19 +144,25 @@ def select_playlist_videos(
     settings: config.AutomationSettings | None = None,
     *,
     max_videos: int | None = None,
+    now: datetime | None = None,
 ) -> list[PlaylistVideo]:
-    """Select deterministic, retry-safe work without performing I/O."""
+    """Select deterministic, retry-safe work and verify reusable downloads."""
     ordered_entries = _deduplicate_entries(entries)
     if not ordered_entries:
         return []
     if state.last_known_video_id is None and not state.videos:
         return ordered_entries[:1]
 
+    resolved = config.load_automation_settings() if settings is None else settings
     if max_videos is None:
-        resolved = config.load_automation_settings() if settings is None else settings
         max_videos = resolved.max_videos_per_run
     if max_videos <= 0:
         raise ValueError("maximum videos per run must be positive")
+    selection_time = datetime.now(timezone.utc) if now is None else now
+    if selection_time.tzinfo is None:
+        raise ValueError("selection time must be timezone-aware")
+    selection_time = selection_time.astimezone(timezone.utc)
+    recovery_after = timedelta(seconds=resolved.download_timeout_seconds)
 
     boundary = next(
         (
@@ -165,12 +172,19 @@ def select_playlist_videos(
         ),
         None,
     )
-    candidates = ordered_entries if boundary is None else ordered_entries[:boundary]
-    selectable = [
-        entry
-        for entry in candidates
-        if _record_is_selectable(state.videos.get(entry.video_id))
-    ]
+    selectable = []
+    for position, entry in enumerate(ordered_entries):
+        record = state.videos.get(entry.video_id)
+        is_newer_than_boundary = boundary is None or position < boundary
+        record_is_selectable = _record_is_selectable(
+            record,
+            now=selection_time,
+            recovery_after=recovery_after,
+        )
+        if not is_newer_than_boundary and not _record_needs_resume(record):
+            continue
+        if record_is_selectable:
+            selectable.append(entry)
     selectable.reverse()
     return selectable[:max_videos]
 
@@ -192,11 +206,14 @@ def _deduplicate_entries(entries: Iterable[PlaylistVideo]) -> list[PlaylistVideo
     return deduplicated
 
 
-def _record_is_selectable(record: VideoRecord | None) -> bool:
+def _record_is_selectable(
+    record: VideoRecord | None,
+    *,
+    now: datetime,
+    recovery_after: timedelta,
+) -> bool:
     if record is None:
         return True
-    if record.download_status in {VideoStatus.DOWNLOADING, VideoStatus.DOWNLOADED}:
-        return False
     if record.final_status in {
         VideoStatus.IMPORT_RUNNING,
         VideoStatus.COMPLETED,
@@ -209,7 +226,35 @@ def _record_is_selectable(record: VideoRecord | None) -> bool:
         or record.final_status in failed_statuses
     ):
         return record.retryable
+    if record.download_status == VideoStatus.DOWNLOADING:
+        updated_at = _parse_timestamp(record.updated_at or "")
+        if updated_at is None:
+            updated_at = _parse_timestamp(record.first_seen_at)
+        return updated_at is not None and now - updated_at >= recovery_after
+    if record.download_status == VideoStatus.DOWNLOADED:
+        return bool(record.download_path and Path(record.download_path).is_file())
     return True
+
+
+def _record_needs_resume(record: VideoRecord | None) -> bool:
+    if record is None:
+        return False
+    failed_statuses = {VideoStatus.FAILED, VideoStatus.FORMAT_UNAVAILABLE}
+    return (
+        record.download_status
+        in {VideoStatus.DOWNLOADING, VideoStatus.DOWNLOADED, *failed_statuses}
+        or record.final_status in failed_statuses
+    )
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
 
 
 __all__ = [

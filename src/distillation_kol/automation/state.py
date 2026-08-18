@@ -6,10 +6,12 @@ import json
 import os
 import re
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from .. import config
 from ..file_lock import advisory_file_lock
@@ -22,6 +24,14 @@ _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 class AutomationStateError(RuntimeError):
     """Persistent automation state could not be read or written safely."""
+
+
+class PlaylistStateMismatchError(AutomationStateError):
+    """Persisted automation state belongs to a different YouTube playlist."""
+
+
+class StateRevisionConflictError(AutomationStateError):
+    """A state snapshot is older than the currently persisted revision."""
 
 
 class RunRecordAlreadyExistsError(AutomationStateError):
@@ -42,6 +52,7 @@ class VideoRecord:
     final_status: VideoStatus = VideoStatus.DISCOVERED
     completed_at: str | None = None
     retryable: bool = False
+    updated_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +68,7 @@ class VideoRecord:
             "final_status": self.final_status.value,
             "completed_at": self.completed_at,
             "retryable": self.retryable,
+            "updated_at": self.updated_at,
         }
 
     @classmethod
@@ -78,6 +90,7 @@ class VideoRecord:
             final_status=_video_status(payload, "final_status"),
             completed_at=_optional_string(payload, "completed_at"),
             retryable=_boolean(payload, "retryable", default=False),
+            updated_at=_optional_string(payload, "updated_at"),
         )
 
 
@@ -87,6 +100,7 @@ class AutomationState:
     last_known_video_id: str | None = None
     videos: dict[str, VideoRecord] = field(default_factory=dict)
     version: int = STATE_VERSION
+    revision: int = 0
 
     @classmethod
     def empty(cls, playlist_url: str) -> AutomationState:
@@ -95,6 +109,7 @@ class AutomationState:
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
+            "revision": self.revision,
             "playlist_url": self.playlist_url,
             "last_known_video_id": self.last_known_video_id,
             "videos": {
@@ -109,6 +124,9 @@ class AutomationState:
         version = _integer(payload, "version")
         if version != STATE_VERSION:
             raise ValueError(f"unsupported automation state version: {version}")
+        revision = _integer(payload, "revision", default=0)
+        if revision < 0:
+            raise ValueError("automation state revision must not be negative")
         raw_videos = _object(payload.get("videos"), "automation state videos")
         videos: dict[str, VideoRecord] = {}
         for video_id, raw_record in raw_videos.items():
@@ -122,6 +140,7 @@ class AutomationState:
             videos[video_id] = record
         return cls(
             version=version,
+            revision=revision,
             playlist_url=_string(payload, "playlist_url"),
             last_known_video_id=_optional_string(payload, "last_known_video_id"),
             videos=videos,
@@ -176,6 +195,63 @@ class RunRecord:
         )
 
 
+StateMutation = Callable[[AutomationState], AutomationState]
+
+
+class StateStore:
+    """Revisioned state persistence with lock-scoped transactional updates."""
+
+    def __init__(
+        self,
+        settings: config.AutomationSettings | None = None,
+    ) -> None:
+        self.settings = _settings(settings)
+
+    @property
+    def path(self) -> Path:
+        return self.settings.state_path
+
+    def load(self) -> AutomationState:
+        with advisory_file_lock(
+            _state_lock_path(self.path),
+            "Timed out waiting for the automation state lock",
+        ):
+            return _load_state_unlocked(self.settings)
+
+    def save(self, state: AutomationState) -> AutomationState:
+        with advisory_file_lock(
+            _state_lock_path(self.path),
+            "Timed out waiting for the automation state lock",
+        ):
+            current = _load_state_unlocked(self.settings)
+            persisted = _next_revision(
+                state,
+                current_revision=current.revision,
+                configured_playlist_url=self.settings.playlist_url,
+            )
+            _atomic_write_json(self.path, persisted.to_dict())
+            return persisted
+
+    def update(self, mutation: StateMutation) -> AutomationState:
+        with advisory_file_lock(
+            _state_lock_path(self.path),
+            "Timed out waiting for the automation state lock",
+        ):
+            current = _load_state_unlocked(self.settings)
+            candidate = mutation(current)
+            if not isinstance(candidate, AutomationState):
+                raise AutomationStateError(
+                    "Automation state mutation must return an AutomationState"
+                )
+            persisted = _next_revision(
+                candidate,
+                current_revision=current.revision,
+                configured_playlist_url=self.settings.playlist_url,
+            )
+            _atomic_write_json(self.path, persisted.to_dict())
+            return persisted
+
+
 def ensure_automation_directories(
     settings: config.AutomationSettings | None = None,
 ) -> config.AutomationSettings:
@@ -194,35 +270,16 @@ def ensure_automation_directories(
 def load_state(
     settings: config.AutomationSettings | None = None,
 ) -> AutomationState:
-    resolved = _settings(settings)
-    path = resolved.state_path
-    with advisory_file_lock(
-        _state_lock_path(path),
-        "Timed out waiting for the automation state lock",
-    ):
-        if not path.exists():
-            return AutomationState.empty(resolved.playlist_url)
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            return AutomationState.from_dict(payload)
-        except FileNotFoundError:
-            return AutomationState.empty(resolved.playlist_url)
-        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise AutomationStateError(f"Cannot read automation state {path}: {exc}") from exc
+    return StateStore(settings).load()
 
 
 def save_state(
     state: AutomationState,
     settings: config.AutomationSettings | None = None,
 ) -> Path:
-    resolved = _settings(settings)
-    path = resolved.state_path
-    with advisory_file_lock(
-        _state_lock_path(path),
-        "Timed out waiting for the automation state lock",
-    ):
-        _atomic_write_json(path, state.to_dict())
-    return path
+    store = StateStore(settings)
+    store.save(state)
+    return store.path
 
 
 def load_run_record(
@@ -268,6 +325,72 @@ def _settings(
 
 def _state_lock_path(state_path: Path) -> Path:
     return state_path.with_name(f".{state_path.name}.lock")
+
+
+def _load_state_unlocked(settings: config.AutomationSettings) -> AutomationState:
+    path = settings.state_path
+    if not path.exists():
+        return AutomationState.empty(settings.playlist_url)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        state = AutomationState.from_dict(payload)
+        _ensure_playlist_matches(state.playlist_url, settings.playlist_url)
+        return state
+    except FileNotFoundError:
+        return AutomationState.empty(settings.playlist_url)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise AutomationStateError(f"Cannot read automation state {path}: {exc}") from exc
+
+
+def _next_revision(
+    state: AutomationState,
+    *,
+    current_revision: int,
+    configured_playlist_url: str,
+) -> AutomationState:
+    if state.revision != current_revision:
+        raise StateRevisionConflictError(
+            "Cannot save stale automation state: "
+            f"expected revision {current_revision}, got {state.revision}"
+        )
+    _ensure_playlist_matches(state.playlist_url, configured_playlist_url)
+    try:
+        validated = AutomationState.from_dict(state.to_dict())
+    except (TypeError, ValueError) as exc:
+        raise AutomationStateError(f"Cannot validate automation state: {exc}") from exc
+    return replace(validated, revision=current_revision + 1)
+
+
+def _ensure_playlist_matches(persisted_url: str, configured_url: str) -> None:
+    persisted_id = _youtube_playlist_id(persisted_url)
+    configured_id = _youtube_playlist_id(configured_url)
+    if persisted_id is None or persisted_id != configured_id:
+        raise PlaylistStateMismatchError(
+            "Persisted playlist state "
+            f"{persisted_id or persisted_url!r} does not match configured playlist "
+            f"{configured_id or configured_url!r}"
+        )
+
+
+def _youtube_playlist_id(url: str) -> str | None:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if hostname != "youtube.com" and not hostname.endswith(".youtube.com"):
+        return None
+    playlist_ids = {
+        value.strip()
+        for value in parse_qs(
+            parsed.query,
+            keep_blank_values=True,
+        ).get("list", [])
+        if value.strip()
+    }
+    if len(playlist_ids) != 1:
+        return None
+    return playlist_ids.pop()
 
 
 def _run_record_path(runs_dir: Path, run_id: str) -> Path:
@@ -327,8 +450,13 @@ def _optional_string(data: dict[str, Any], key: str) -> str | None:
     return value
 
 
-def _integer(data: dict[str, Any], key: str) -> int:
-    value = data.get(key)
+def _integer(
+    data: dict[str, Any],
+    key: str,
+    *,
+    default: int | None = None,
+) -> int:
+    value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{key} must be an integer")
     return value
@@ -358,8 +486,11 @@ def _string_tuple(data: dict[str, Any], key: str) -> tuple[str, ...]:
 __all__ = [
     "AutomationState",
     "AutomationStateError",
+    "PlaylistStateMismatchError",
     "RunRecord",
     "RunRecordAlreadyExistsError",
+    "StateRevisionConflictError",
+    "StateStore",
     "VideoRecord",
     "ensure_automation_directories",
     "load_run_record",

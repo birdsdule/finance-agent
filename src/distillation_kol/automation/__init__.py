@@ -36,8 +36,11 @@ class PlaylistVideo:
 from .state import (  # noqa: E402
     AutomationState,
     AutomationStateError,
+    PlaylistStateMismatchError,
     RunRecord,
     RunRecordAlreadyExistsError,
+    StateRevisionConflictError,
+    StateStore,
     VideoRecord,
 )
 
@@ -45,9 +48,12 @@ __all__ = [
     "AutomationState",
     "AutomationStateError",
     "PlaylistVideo",
+    "PlaylistStateMismatchError",
     "RunOutcome",
     "RunRecord",
     "RunRecordAlreadyExistsError",
+    "StateRevisionConflictError",
+    "StateStore",
     "VideoRecord",
     "VideoStatus",
 ]

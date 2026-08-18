@@ -1,4 +1,7 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
@@ -6,9 +9,12 @@ from distillation_kol import config
 from distillation_kol.automation import (
     AutomationState,
     AutomationStateError,
+    PlaylistStateMismatchError,
     RunOutcome,
     RunRecord,
     RunRecordAlreadyExistsError,
+    StateRevisionConflictError,
+    StateStore,
     VideoRecord,
     VideoStatus,
 )
@@ -21,9 +27,12 @@ from distillation_kol.automation.state import (
 )
 
 
-def _settings(tmp_path):
+def _settings(tmp_path, *, playlist_url=None):
+    env = {"DKOL_AUTOMATION_ROOT": str(tmp_path / "automation")}
+    if playlist_url is not None:
+        env["DKOL_AUTOMATION_PLAYLIST_URL"] = playlist_url
     return config.load_automation_settings(
-        {"DKOL_AUTOMATION_ROOT": str(tmp_path / "automation")},
+        env,
         project_root=tmp_path,
     )
 
@@ -50,6 +59,7 @@ def test_atomic_state_roundtrip_uses_configured_path(tmp_path, monkeypatch):
         attempt_count=2,
         import_job_id="job-123",
         final_status=VideoStatus.IMPORT_RUNNING,
+        updated_at="2026-08-18T02:02:00Z",
     )
     expected = AutomationState(
         playlist_url=settings.playlist_url,
@@ -68,13 +78,16 @@ def test_atomic_state_roundtrip_uses_configured_path(tmp_path, monkeypatch):
     path = save_state(expected, settings)
 
     assert path == settings.state_path
-    assert load_state(settings) == expected
+    persisted = load_state(settings)
+    assert persisted == replace(expected, revision=1)
     assert replace_calls and replace_calls[0][1] == settings.state_path
     assert replace_calls[0][0] != settings.state_path
     assert not list(settings.state_path.parent.glob("*.tmp"))
     payload = json.loads(settings.state_path.read_text(encoding="utf-8"))
     assert payload["version"] == 1
+    assert payload["revision"] == 1
     assert payload["videos"][record.video_id]["attempt_count"] == 2
+    assert payload["videos"][record.video_id]["updated_at"] == "2026-08-18T02:02:00Z"
 
 
 def test_state_functions_lazily_consume_automation_settings(tmp_path, monkeypatch):
@@ -88,7 +101,7 @@ def test_state_functions_lazily_consume_automation_settings(tmp_path, monkeypatc
 
     save_state(expected)
 
-    assert load_state() == expected
+    assert load_state() == replace(expected, revision=1)
 
 
 def test_corrupt_state_raises_explicit_error_without_resetting_file(tmp_path):
@@ -120,6 +133,96 @@ def test_invalid_typed_state_schema_raises_explicit_error(tmp_path):
 
     with pytest.raises(AutomationStateError, match="videos must be a JSON object"):
         load_state(settings)
+
+
+def test_two_stale_snapshots_cannot_silently_overwrite_each_other(tmp_path):
+    settings = _settings(tmp_path)
+    first_snapshot = load_state(settings)
+    second_snapshot = load_state(settings)
+
+    save_state(
+        replace(first_snapshot, last_known_video_id="AAAAAAAAAAA"),
+        settings,
+    )
+
+    with pytest.raises(StateRevisionConflictError, match="expected revision 1, got 0"):
+        save_state(
+            replace(second_snapshot, last_known_video_id="BBBBBBBBBBB"),
+            settings,
+        )
+
+    persisted = load_state(settings)
+    assert persisted.revision == 1
+    assert persisted.last_known_video_id == "AAAAAAAAAAA"
+
+
+def test_state_store_transaction_serializes_load_mutate_save(tmp_path):
+    settings = _settings(tmp_path)
+    store = StateStore(settings)
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_attempted = threading.Event()
+    second_entered = threading.Event()
+    second_seen = []
+
+    def first_mutation(state):
+        first_entered.set()
+        assert release_first.wait(timeout=5)
+        return replace(state, last_known_video_id="AAAAAAAAAAA")
+
+    def second_mutation(state):
+        second_entered.set()
+        second_seen.append((state.revision, state.last_known_video_id))
+        return replace(state, last_known_video_id="BBBBBBBBBBB")
+
+    def second_transaction():
+        second_attempted.set()
+        return store.update(second_mutation)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(store.update, first_mutation)
+        assert first_entered.wait(timeout=5)
+        second = executor.submit(second_transaction)
+        assert second_attempted.wait(timeout=5)
+        assert not second_entered.wait(timeout=0.2)
+        release_first.set()
+        first_result = first.result(timeout=5)
+        second_result = second.result(timeout=5)
+
+    assert first_result.revision == 1
+    assert second_result.revision == 2
+    assert second_seen == [(1, "AAAAAAAAAAA")]
+    assert load_state(settings) == second_result
+
+
+def test_load_accepts_same_playlist_id_with_harmless_url_variants(tmp_path):
+    persisted_url = (
+        "https://www.youtube.com/playlist?feature=share&list=PL-valid_123&index=2"
+    )
+    configured_url = (
+        "https://m.youtube.com/playlist?index=9&list=PL-valid_123&utm_source=test"
+    )
+    initial_settings = _settings(tmp_path, playlist_url=persisted_url)
+    save_state(AutomationState.empty(persisted_url), initial_settings)
+
+    configured_settings = _settings(tmp_path, playlist_url=configured_url)
+
+    loaded = load_state(configured_settings)
+    assert loaded.playlist_url == persisted_url
+    assert loaded.revision == 1
+
+
+def test_load_rejects_state_bound_to_a_different_playlist(tmp_path):
+    first_url = "https://www.youtube.com/playlist?list=PL-first_123"
+    second_url = "https://www.youtube.com/playlist?list=PL-second_456"
+    first_settings = _settings(tmp_path, playlist_url=first_url)
+    save_state(AutomationState.empty(first_url), first_settings)
+
+    with pytest.raises(
+        PlaylistStateMismatchError,
+        match="PL-first_123.*PL-second_456",
+    ):
+        load_state(_settings(tmp_path, playlist_url=second_url))
 
 
 def test_run_records_are_atomic_and_immutable_per_run_id(tmp_path):
