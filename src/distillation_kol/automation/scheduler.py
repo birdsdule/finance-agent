@@ -531,15 +531,25 @@ def _parse_status(raw_output: object) -> ScheduledTaskStatus:
 
 
 def _status_datetime(value: object) -> datetime | None:
-    if value is None or value == "":
+    if value is None:
         return None
-    if not isinstance(value, str):
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        if value == "":
+            return None
+        normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise SchedulerError(
+                "Task Scheduler returned invalid status data."
+            ) from exc
+    else:
         raise SchedulerError("Task Scheduler returned invalid status data.")
-    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
-    try:
-        return datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise SchedulerError("Task Scheduler returned invalid status data.") from exc
+    if parsed.year <= 1900:
+        return None
+    return parsed
 
 
 def _safe_command_output(value: object) -> str:
@@ -599,7 +609,7 @@ try {
     throw
 }
 function Convert-TaskDate($value) {
-    if ($null -eq $value -or $value.Year -le 1) { return $null }
+    if ($null -eq $value -or $value.Year -le 1900) { return $null }
     return $value.ToString("o")
 }
 $states = @("Unknown", "Disabled", "Queued", "Ready", "Running")

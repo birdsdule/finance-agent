@@ -441,6 +441,28 @@ def test_status_parses_locale_independent_json_and_uses_task_name_environment(
     assert kwargs["check"] is False
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("1899-12-30T00:00:00", None),
+        (datetime(1899, 12, 30), None),
+        ("1900-12-31T23:59:59+00:00", None),
+        ("2026-08-18T14:00:00", datetime(2026, 8, 18, 14, 0)),
+        (
+            "2026-08-18T14:00:00+08:00",
+            datetime.fromisoformat("2026-08-18T14:00:00+08:00"),
+        ),
+        (
+            datetime.fromisoformat("2026-08-18T14:00:00+08:00"),
+            datetime.fromisoformat("2026-08-18T14:00:00+08:00"),
+        ),
+    ],
+)
+def test_status_datetime_normalizes_scheduler_sentinels(value, expected):
+    assert scheduler._status_datetime(value) == expected
+
+
 def test_status_distinguishes_missing_task_from_command_failure(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     results = [
