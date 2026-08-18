@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+automation = [
+    "playwright>=1.50",
+]
 ingest = [
     "youtube-transcript-api>=0.6",
     "yt-dlp>=2024.0",

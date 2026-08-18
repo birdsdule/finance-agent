@@ -30,6 +30,69 @@ IMPORT_DIR = Path(os.getenv("DKOL_IMPORT_DIR", Path.home() / "Downloads" / "rhin
 IMPORT_SETTINGS_FILE = DATA_DIR / "import_center.json"
 IMPORT_JOB_DIR = Path(os.getenv("DKOL_IMPORT_JOB_DIR", DATA_DIR / "import_jobs"))
 
+# Daily YouTube automation. All browser data stays in a dedicated Edge profile.
+AUTOMATION_PLAYLIST_URL = os.getenv(
+    "DKOL_AUTOMATION_PLAYLIST_URL",
+    "https://www.youtube.com/playlist?list=PLWlvs-IMtETjc_nxOd602B-k7kxfIDz-M",
+)
+AUTOMATION_ROOT = Path(os.getenv("DKOL_AUTOMATION_ROOT", DATA_DIR / "automation"))
+AUTOMATION_STATE_PATH = Path(
+    os.getenv(
+        "DKOL_AUTOMATION_STATE_PATH",
+        AUTOMATION_ROOT / "youtube_playlist_state.json",
+    )
+)
+AUTOMATION_RUNS_DIR = Path(
+    os.getenv("DKOL_AUTOMATION_RUNS_DIR", AUTOMATION_ROOT / "runs")
+)
+AUTOMATION_LOGS_DIR = Path(
+    os.getenv("DKOL_AUTOMATION_LOGS_DIR", AUTOMATION_ROOT / "logs")
+)
+AUTOMATION_DIAGNOSTICS_DIR = Path(
+    os.getenv(
+        "DKOL_AUTOMATION_DIAGNOSTICS_DIR",
+        AUTOMATION_ROOT / "diagnostics",
+    )
+)
+AUTOMATION_EDGE_PROFILE_DIR = Path(
+    os.getenv(
+        "DKOL_AUTOMATION_EDGE_PROFILE_DIR",
+        AUTOMATION_ROOT / "edge-profile",
+    )
+)
+AUTOMATION_EDGE_EXTENSION_ID = os.getenv(
+    "DKOL_AUTOMATION_EDGE_EXTENSION_ID",
+    "kdchaffofkjcknmfgaimnahkifbcipdf",
+)
+AUTOMATION_KOL_ID = os.getenv("DKOL_AUTOMATION_KOL_ID", "yt_blogger")
+AUTOMATION_PLAYLIST_SCAN_LIMIT = int(
+    os.getenv("DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT", "10")
+)
+AUTOMATION_MAX_VIDEOS_PER_RUN = int(
+    os.getenv("DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN", "3")
+)
+AUTOMATION_SCHEDULER_TASK_NAME = os.getenv(
+    "DKOL_AUTOMATION_SCHEDULER_TASK_NAME",
+    "DistillationKOL-YouTubeDaily",
+)
+AUTOMATION_DAILY_START = os.getenv("DKOL_AUTOMATION_DAILY_START", "10:00")
+AUTOMATION_DAILY_END = os.getenv("DKOL_AUTOMATION_DAILY_END", "14:00")
+AUTOMATION_REPEAT_MINUTES = int(
+    os.getenv("DKOL_AUTOMATION_REPEAT_MINUTES", "30")
+)
+AUTOMATION_PAGE_WAIT_SECONDS = int(
+    os.getenv("DKOL_AUTOMATION_PAGE_WAIT_SECONDS", "60")
+)
+AUTOMATION_SELECTOR_WAIT_SECONDS = int(
+    os.getenv("DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS", "90")
+)
+AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS = int(
+    os.getenv("DKOL_AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS", str(30 * 60))
+)
+AUTOMATION_DOWNLOAD_STABLE_SECONDS = int(
+    os.getenv("DKOL_AUTOMATION_DOWNLOAD_STABLE_SECONDS", "10")
+)
+
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
     """Return one canonical absolute path for database access and identity."""
