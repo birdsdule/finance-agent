@@ -347,8 +347,8 @@ def _render_ticker(ticker: str, notes: list[StockNote]) -> None:
     st.markdown(_timeline_html(notes), unsafe_allow_html=True)
 
 
-def _render_briefing_tab(kol_id: str) -> None:
-    days = available_days(kol_id)
+def _render_briefing_tab(kol_id: str, db_path: Path) -> None:
+    days = available_days(kol_id, db_path=db_path)
     if not days:
         st.info("暂无已导入的视频。用 `dkol ingest --kol %s --file <音频/视频>` 导入后即可生成简报。" % kol_id)
         return
@@ -373,7 +373,7 @@ def _render_briefing_tab(kol_id: str) -> None:
     else:
         try:
             with st.spinner("正在生成简报…"):
-                text = build_briefing(kol_id, day, force=True).text
+                text = build_briefing(kol_id, day, force=True, db_path=db_path).text
         except Exception as exc:  # noqa: BLE001 - keep one LLM failure from crashing the app
             st.error(f"简报生成失败：{exc}")
             st.info("视频与已有缓存未受影响。请稍后再次点击生成。")
@@ -452,7 +452,7 @@ def _render_import_job(job: dict) -> None:
                 st.code(error)
 
 
-def _render_import_tab(kol_id: str) -> None:
+def _render_import_tab(kol_id: str, db_path: Path) -> None:
     st.markdown("### 📥 视频导入中心")
     st.caption("本地扫描与数据库去重不调用 LLM；只有观点蒸馏和日报生成会调用模型。")
 
@@ -485,7 +485,7 @@ def _render_import_tab(kol_id: str) -> None:
             return
 
     try:
-        candidates = scan_import_folder(kol_id, directory)
+        candidates = scan_import_folder(kol_id, directory, db_path=db_path)
     except NotADirectoryError:
         st.warning(f"目录不存在：`{directory}`")
         return
@@ -529,7 +529,7 @@ def _render_import_tab(kol_id: str) -> None:
     ):
         try:
             save_import_directory(directory)
-            start_import_job(kol_id, selected)
+            start_import_job(kol_id, selected, db_path=db_path)
         except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
             st.error(f"无法启动导入任务：{exc}")
         else:
@@ -564,10 +564,10 @@ def render(db_path: Path, kol_id: str, top_n: int) -> None:
     tabs = st.tabs(tab_labels)
 
     with tabs[0]:
-        _render_import_tab(kol_id)
+        _render_import_tab(kol_id, db_path)
 
     with tabs[1]:
-        _render_briefing_tab(kol_id)
+        _render_briefing_tab(kol_id, db_path)
 
     with tabs[2]:
         if not index_tickers:

@@ -4,8 +4,10 @@ Verifies the app script runs end-to-end without raising and produces tabs from a
 seeded database — no browser, no manual clicking.
 """
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -128,6 +130,104 @@ def test_briefing_requires_explicit_generation_and_shows_failure(tmp_path, monke
     generate.click().run()
     assert not at.exception
     assert any("简报生成失败：LLM unavailable" in item.value for item in at.error)
+
+
+def test_import_tab_passes_selected_database_to_scan_and_job(
+    tmp_path,
+    monkeypatch,
+):
+    from distillation_kol.analytics import dashboard
+
+    selected_db = tmp_path / "selected.db"
+    selected_file = tmp_path / "selected.txt"
+    selected_file.write_text("selected", encoding="utf-8")
+    seen = {}
+
+    class Column:
+        def button(self, *args, **kwargs):
+            return kwargs.get("key", "").startswith("start-import-job")
+
+    fake_st = SimpleNamespace(
+        markdown=lambda *args, **kwargs: None,
+        caption=lambda *args, **kwargs: None,
+        text_input=lambda *args, **kwargs: str(tmp_path),
+        columns=lambda *args, **kwargs: (Column(), Column()),
+        rerun=lambda: None,
+        error=lambda *args, **kwargs: None,
+        warning=lambda *args, **kwargs: None,
+        success=lambda *args, **kwargs: None,
+        dataframe=lambda *args, **kwargs: None,
+        multiselect=lambda *args, **kwargs: [str(selected_file.resolve())],
+        button=lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(dashboard, "st", fake_st)
+    monkeypatch.setattr(dashboard, "load_import_directory", lambda: tmp_path)
+    monkeypatch.setattr(dashboard, "save_import_directory", lambda directory: None)
+    monkeypatch.setattr(dashboard, "latest_job", lambda kol_id: None)
+    def fake_scan(kol_id, directory, db_path=None):
+        seen["scan_db"] = db_path
+        return [
+            SimpleNamespace(
+                path=str(selected_file.resolve()),
+                name=selected_file.name,
+                size=selected_file.stat().st_size,
+                modified_at=datetime.now(timezone.utc).isoformat(),
+                imported=False,
+            )
+        ]
+
+    monkeypatch.setattr(dashboard, "scan_import_folder", fake_scan)
+
+    def fake_start(kol_id, paths, db_path=None):
+        seen["job_db"] = db_path
+        return {}
+
+    monkeypatch.setattr(dashboard, "start_import_job", fake_start)
+
+    dashboard._render_import_tab("yt_blogger", selected_db)
+
+    assert seen == {"scan_db": selected_db, "job_db": selected_db}
+
+
+def test_briefing_tab_passes_selected_database(tmp_path, monkeypatch):
+    from distillation_kol.analytics import dashboard
+
+    selected_db = tmp_path / "selected.db"
+    chosen_day = datetime(2026, 8, 18, tzinfo=timezone.utc).date()
+    seen = {}
+
+    class DayColumn:
+        def selectbox(self, *args, **kwargs):
+            return chosen_day
+
+    fake_st = SimpleNamespace(
+        info=lambda *args, **kwargs: None,
+        columns=lambda *args, **kwargs: (DayColumn(), nullcontext()),
+        write=lambda *args, **kwargs: None,
+        button=lambda *args, **kwargs: True,
+        spinner=lambda *args, **kwargs: nullcontext(),
+        error=lambda *args, **kwargs: None,
+        caption=lambda *args, **kwargs: None,
+        markdown=lambda *args, **kwargs: None,
+        download_button=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(dashboard, "st", fake_st)
+
+    def fake_days(kol_id, db_path=None):
+        seen["days_db"] = db_path
+        return [chosen_day]
+
+    def fake_briefing(kol_id, day, force=False, db_path=None):
+        seen["brief_db"] = db_path
+        return SimpleNamespace(text="briefing")
+
+    monkeypatch.setattr(dashboard, "available_days", fake_days)
+    monkeypatch.setattr(dashboard, "load_cached_briefing", lambda *args: None)
+    monkeypatch.setattr(dashboard, "build_briefing", fake_briefing)
+
+    dashboard._render_briefing_tab("yt_blogger", selected_db)
+
+    assert seen == {"days_db": selected_db, "brief_db": selected_db}
 
 
 def test_price_chart_builds_candlestick(monkeypatch):

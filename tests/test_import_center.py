@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from distillation_kol import config, import_center, import_worker
+from distillation_kol.config import KOLConfig
 from distillation_kol.models import RawItem, Source
 from distillation_kol.pipeline import DistillReport
 from distillation_kol.store import Store
@@ -63,6 +67,7 @@ def test_import_directory_settings_roundtrip(monkeypatch, tmp_path):
 
 def test_active_job_prevents_duplicate_worker(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
+    worker_token = "matching-token"
     job = {
         "id": "existing",
         "kol_id": "yt_blogger",
@@ -70,9 +75,11 @@ def test_active_job_prevents_duplicate_worker(monkeypatch, tmp_path):
         "stage": "ingest",
         "created_at": "2026-08-11T00:00:00+00:00",
         "pid": os.getpid(),
+        "worker_token": worker_token,
         "errors": [],
     }
     import_center.save_job(job)
+    import_center.write_worker_heartbeat(job["id"], worker_token)
 
     def should_not_start(*args, **kwargs):
         raise AssertionError("must reuse the active job")
@@ -84,6 +91,7 @@ def test_active_job_prevents_duplicate_worker(monkeypatch, tmp_path):
 
 def test_active_job_wins_over_newer_terminal_job(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
+    worker_token = "matching-token"
     import_center.save_job(
         {
             "id": "active",
@@ -92,9 +100,11 @@ def test_active_job_wins_over_newer_terminal_job(monkeypatch, tmp_path):
             "stage": "ingest",
             "created_at": "2026-08-10T00:00:00+00:00",
             "pid": os.getpid(),
+            "worker_token": worker_token,
             "errors": [],
         }
     )
+    import_center.write_worker_heartbeat("active", worker_token)
     import_center.save_job(
         {
             "id": "newer-terminal",
@@ -152,6 +162,173 @@ def test_concurrent_launches_create_only_one_job(monkeypatch, tmp_path):
     assert len(list(config.IMPORT_JOB_DIR.glob("*.json"))) == 1
 
 
+def test_start_job_persists_resolved_db_path_and_worker_token(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    default_db = tmp_path / "default.db"
+    selected_db = tmp_path / "selected" / ".." / "selected.db"
+    selected = tmp_path / "new.txt"
+    selected.write_text("transcript", encoding="utf-8")
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    monkeypatch.setattr(
+        import_center.subprocess,
+        "Popen",
+        lambda *args, **kwargs: SimpleNamespace(pid=os.getpid()),
+    )
+
+    job = import_center.start_import_job(
+        "yt_blogger",
+        [str(selected)],
+        db_path=selected_db,
+    )
+
+    assert job["db_path"] == str(selected_db.resolve())
+    assert job["worker_token"]
+    assert not default_db.exists()
+
+
+def test_start_job_rejects_unknown_and_unsupported_kols(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        import_center,
+        "load_kols",
+        lambda: {
+            "x_blogger": KOLConfig("x_blogger", "X Blogger", "x"),
+        },
+    )
+    monkeypatch.setattr(
+        import_center.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("unsupported jobs must not launch")
+        ),
+    )
+
+    with pytest.raises(ValueError, match="不存在"):
+        import_center.start_import_job("missing", [str(tmp_path / "new.txt")])
+    with pytest.raises(ValueError, match="不支持本地文件导入"):
+        import_center.start_import_job("x_blogger", [str(tmp_path / "new.txt")])
+    assert not config.IMPORT_JOB_DIR.exists()
+
+
+def test_refresh_job_accepts_live_worker_with_fresh_matching_heartbeat(
+    monkeypatch,
+    tmp_path,
+):
+    _paths(monkeypatch, tmp_path)
+    job = {
+        "id": "healthy",
+        "kol_id": "yt_blogger",
+        "status": "running",
+        "stage": "ingest",
+        "created_at": "2026-08-11T00:00:00+00:00",
+        "started_at": "2026-08-11T00:00:01+00:00",
+        "pid": 12345,
+        "worker_token": "healthy-token",
+        "errors": [],
+    }
+    import_center.save_job(job)
+    import_center.write_worker_heartbeat(job["id"], job["worker_token"], pid=job["pid"])
+    monkeypatch.setattr(import_center, "_pid_running", lambda pid: True)
+
+    refreshed = import_center.refresh_job(import_center.load_job(job["id"]))
+
+    assert refreshed["status"] == "running"
+    assert refreshed["errors"] == []
+
+
+def test_refresh_job_allows_heartbeat_startup_grace(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    job = {
+        "id": "starting",
+        "kol_id": "yt_blogger",
+        "status": "running",
+        "stage": "ingest",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "pid": 12345,
+        "worker_token": "starting-token",
+        "errors": [],
+    }
+    import_center.save_job(job)
+    monkeypatch.setattr(import_center, "_pid_running", lambda pid: True)
+
+    refreshed = import_center.refresh_job(import_center.load_job(job["id"]))
+
+    assert refreshed["status"] == "running"
+    assert refreshed["errors"] == []
+
+
+@pytest.mark.parametrize("heartbeat_kind", ["stale", "mismatched"])
+def test_refresh_job_fails_live_worker_with_invalid_heartbeat(
+    monkeypatch,
+    tmp_path,
+    heartbeat_kind,
+):
+    _paths(monkeypatch, tmp_path)
+    job = {
+        "id": f"invalid-{heartbeat_kind}",
+        "kol_id": "yt_blogger",
+        "status": "running",
+        "stage": "ingest",
+        "created_at": "2026-08-11T00:00:00+00:00",
+        "started_at": "2026-08-11T00:00:01+00:00",
+        "pid": 12345,
+        "worker_token": "expected-token",
+        "errors": [],
+    }
+    import_center.save_job(job)
+    heartbeat = {
+        "job_id": job["id"],
+        "worker_token": (
+            "wrong-token" if heartbeat_kind == "mismatched" else job["worker_token"]
+        ),
+        "pid": job["pid"],
+        "updated_at": (
+            datetime.now(timezone.utc).isoformat()
+            if heartbeat_kind == "mismatched"
+            else "2026-08-11T00:00:02+00:00"
+        ),
+    }
+    import_center._atomic_write_json(
+        import_center._heartbeat_path(job["id"]),
+        heartbeat,
+    )
+    monkeypatch.setattr(import_center, "_pid_running", lambda pid: True)
+
+    refreshed = import_center.refresh_job(import_center.load_job(job["id"]))
+
+    assert refreshed["status"] == "failed"
+    assert refreshed["stage"] == "done"
+    assert any("心跳" in error for error in refreshed["errors"])
+
+
+def test_refresh_job_never_changes_terminal_state(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    job = {
+        "id": "terminal",
+        "kol_id": "yt_blogger",
+        "status": "completed",
+        "stage": "done",
+        "created_at": "2026-08-11T00:00:00+00:00",
+        "pid": 12345,
+        "worker_token": "old-token",
+        "errors": [],
+    }
+    import_center.save_job(job)
+    monkeypatch.setattr(
+        import_center,
+        "_pid_running",
+        lambda pid: (_ for _ in ()).throw(
+            AssertionError("terminal jobs must not be revalidated")
+        ),
+    )
+
+    refreshed = import_center.refresh_job(import_center.load_job(job["id"]))
+
+    assert refreshed["status"] == "completed"
+    assert refreshed["errors"] == []
+
+
 def test_worker_continues_after_one_file_failure(monkeypatch, tmp_path):
     _paths(monkeypatch, tmp_path)
     first = tmp_path / "first.txt"
@@ -178,7 +355,7 @@ def test_worker_continues_after_one_file_failure(monkeypatch, tmp_path):
     }
     import_center.save_job(job)
 
-    def fake_ingest(kol_id, files):
+    def fake_ingest(kol_id, files, db_path=None):
         if Path(files[0]).name == "second.txt":
             raise RuntimeError("bad transcript")
         return [date(2026, 8, 10)]
@@ -187,12 +364,12 @@ def test_worker_continues_after_one_file_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(
         import_worker,
         "distill_report",
-        lambda kol_id: DistillReport(inserted=7),
+        lambda kol_id, db_path=None: DistillReport(inserted=7),
     )
     monkeypatch.setattr(
         import_worker,
         "_save_briefing",
-        lambda kol_id, day: tmp_path / f"{day.isoformat()}.md",
+        lambda kol_id, day, db_path=None: tmp_path / f"{day.isoformat()}.md",
     )
 
     result = import_worker.run_import_job("job-1")
@@ -243,17 +420,17 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
     monkeypatch.setattr(
         import_worker,
         "ingest_days",
-        lambda kol_id, files: [ingest_dates[Path(files[0]).name]],
+        lambda kol_id, files, db_path=None: [ingest_dates[Path(files[0]).name]],
     )
     distill_calls = []
 
-    def fake_distill(kol_id):
-        distill_calls.append(kol_id)
+    def fake_distill(kol_id, db_path=None):
+        distill_calls.append((kol_id, db_path))
         return DistillReport(inserted=4)
 
     monkeypatch.setattr(import_worker, "distill_report", fake_distill)
 
-    def fake_briefing(kol_id, day):
+    def fake_briefing(kol_id, day, db_path=None):
         if day == date(2026, 8, 11):
             raise RuntimeError("LLM unavailable")
         return tmp_path / f"{day.isoformat()}.md"
@@ -263,7 +440,7 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
     result = import_worker.run_import_job("job-2")
 
     assert result["status"] == "completed_with_errors"
-    assert distill_calls == ["yt_blogger"]
+    assert distill_calls == [("yt_blogger", config.DB_PATH)]
     assert result["beliefs_added"] == 4
     assert result["dates"] == ["2026-08-10", "2026-08-11"]
     assert [item["status"] for item in result["files"]] == ["imported"] * 3
@@ -322,7 +499,7 @@ def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
     monkeypatch.setattr(
         import_worker,
         "ingest_days",
-        lambda kol_id, files: [date(2026, 8, 18)],
+        lambda kol_id, files, db_path=None: [date(2026, 8, 18)],
     )
     from distillation_kol import llm
 
@@ -345,7 +522,7 @@ def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
     monkeypatch.setattr(
         import_worker,
         "_save_briefing",
-        lambda kol_id, day: tmp_path / f"{day.isoformat()}.md",
+        lambda kol_id, day, db_path=None: tmp_path / f"{day.isoformat()}.md",
     )
 
     result = import_worker.run_import_job("job-distill-error")
@@ -363,3 +540,145 @@ def test_worker_records_extraction_failure_and_continues(monkeypatch, tmp_path):
         assert successful_id not in {
             item.id for item in store.pending_raw_items("yt_blogger")
         }
+
+
+def test_worker_uses_job_database_for_every_database_stage(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    default_db = tmp_path / "default.db"
+    selected_db = tmp_path / "selected.db"
+    selected = tmp_path / "selected.txt"
+    selected.write_text("selected", encoding="utf-8")
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    import_center.save_job(
+        {
+            "id": "job-selected-db",
+            "kol_id": "yt_blogger",
+            "db_path": str(selected_db),
+            "worker_token": "selected-db-token",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [
+                {
+                    "path": str(selected),
+                    "name": selected.name,
+                    "status": "pending",
+                    "date": None,
+                    "error": None,
+                }
+            ],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    calls = []
+
+    def fake_ingest(kol_id, files, db_path=None):
+        calls.append(("ingest", db_path))
+        return [date(2026, 8, 18)]
+
+    def fake_distill(kol_id, db_path=None):
+        calls.append(("distill", db_path))
+        return DistillReport(inserted=1)
+
+    def fake_brief(kol_id, day, db_path=None):
+        calls.append(("brief", db_path))
+        return tmp_path / "brief.md"
+
+    monkeypatch.setattr(import_worker, "ingest_days", fake_ingest)
+    monkeypatch.setattr(import_worker, "distill_report", fake_distill)
+    monkeypatch.setattr(import_worker, "_save_briefing", fake_brief)
+
+    result = import_worker.run_import_job("job-selected-db")
+
+    assert result["status"] == "completed"
+    assert calls == [
+        ("ingest", selected_db),
+        ("distill", selected_db),
+        ("brief", selected_db),
+    ]
+    assert not import_center._heartbeat_path(result["id"]).exists()
+    assert not default_db.exists()
+
+
+def test_worker_marks_all_file_failures_failed_and_returns_nonzero(
+    monkeypatch,
+    tmp_path,
+):
+    _paths(monkeypatch, tmp_path)
+    selected = tmp_path / "selected.txt"
+    selected.write_text("selected", encoding="utf-8")
+    import_center.save_job(
+        {
+            "id": "job-all-failed",
+            "kol_id": "yt_blogger",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [
+                {
+                    "path": str(selected),
+                    "name": selected.name,
+                    "status": "pending",
+                    "date": None,
+                    "error": None,
+                }
+            ],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    monkeypatch.setattr(
+        import_worker,
+        "ingest_days",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("bad file")),
+    )
+
+    result = import_worker.run_import_job("job-all-failed")
+
+    assert result["status"] == "failed"
+    assert result["files"][0]["status"] == "failed"
+    monkeypatch.setattr(import_worker, "run_import_job", lambda job_id: result)
+    monkeypatch.setattr(sys, "argv", ["import-worker", "--job-id", result["id"]])
+    assert import_worker.main() == 1
+
+
+def test_worker_all_skipped_without_errors_completes(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    selected = tmp_path / "selected.txt"
+    selected.write_text("selected", encoding="utf-8")
+    import_center.save_job(
+        {
+            "id": "job-skipped",
+            "kol_id": "yt_blogger",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [
+                {
+                    "path": str(selected),
+                    "name": selected.name,
+                    "status": "pending",
+                    "date": None,
+                    "error": None,
+                }
+            ],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    monkeypatch.setattr(import_worker, "ingest_days", lambda *args, **kwargs: [])
+
+    result = import_worker.run_import_job("job-skipped")
+
+    assert result["status"] == "completed"
+    assert result["files"][0]["status"] == "skipped"

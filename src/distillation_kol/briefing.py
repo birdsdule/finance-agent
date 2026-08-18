@@ -65,9 +65,12 @@ def _latest_day(conn, kol_id: str) -> date | None:
     return date.fromisoformat(row["d"]) if row and row["d"] else None
 
 
-def available_days(kol_id: str) -> list[date]:
+def available_days(
+    kol_id: str,
+    db_path: str | Path | None = None,
+) -> list[date]:
     """Distinct dates that have imported video(s), newest first (for the UI picker)."""
-    with Store(config.DB_PATH) as st:
+    with Store(db_path if db_path is not None else config.DB_PATH) as st:
         rows = st.conn.execute(
             "SELECT DISTINCT substr(published_at,1,10) d FROM raw_items "
             "WHERE kol_id=? AND published_at IS NOT NULL ORDER BY d DESC", (kol_id,),
@@ -75,8 +78,13 @@ def available_days(kol_id: str) -> list[date]:
     return [date.fromisoformat(r["d"]) for r in rows if r["d"]]
 
 
-def build_briefing(kol_id: str, day: date | None = None, call=None,
-                   force: bool = False) -> BriefingResult:
+def build_briefing(
+    kol_id: str,
+    day: date | None = None,
+    call=None,
+    force: bool = False,
+    db_path: str | Path | None = None,
+) -> BriefingResult:
     """Generate (or load) a briefing for one day's video(s).
 
     Read-through persistent cache: once generated, the raw text is stored under
@@ -89,7 +97,7 @@ def build_briefing(kol_id: str, day: date | None = None, call=None,
         from .llm import call_text as call
 
     cfg = load_kols()[kol_id]
-    with Store(config.DB_PATH) as st:
+    with Store(db_path if db_path is not None else config.DB_PATH) as st:
         conn = st.conn
         if day is None:
             day = _latest_day(conn, kol_id)

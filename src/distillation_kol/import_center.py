@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -16,10 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from . import config
+from .config import load_kols
 from .ingest.youtube_source import IMPORT_EXTS
 from .store import Store
 
 ACTIVE_STATUSES = {"queued", "running"}
+WORKER_START_TIMEOUT_SECONDS = 60
+WORKER_STARTUP_GRACE_SECONDS = 15
+WORKER_HEARTBEAT_INTERVAL_SECONDS = 5
+WORKER_HEARTBEAT_MAX_AGE_SECONDS = 30
 
 
 def _now() -> str:
@@ -44,13 +50,13 @@ def scan_import_folder(
     kol_id: str,
     directory: str | Path,
     *,
-    db_path: Path | None = None,
+    db_path: str | Path | None = None,
 ) -> list[ImportCandidate]:
     """List supported local files, newest first, and mark database duplicates."""
     folder = Path(directory).expanduser()
     if not folder.is_dir():
         raise NotADirectoryError(str(folder))
-    with Store(db_path or config.DB_PATH) as store:
+    with Store(db_path if db_path is not None else config.DB_PATH) as store:
         known = store.existing_urls(kol_id)
     candidates: list[ImportCandidate] = []
     for path in folder.iterdir():
@@ -108,6 +114,10 @@ def _job_path(job_id: str) -> Path:
     return config.IMPORT_JOB_DIR / f"{job_id}.json"
 
 
+def _heartbeat_path(job_id: str) -> Path:
+    return config.IMPORT_JOB_DIR / f"{job_id}.heartbeat"
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -139,6 +149,51 @@ def load_job(job_id: str) -> dict[str, Any] | None:
         return job if isinstance(job, dict) else None
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def write_worker_heartbeat(
+    job_id: str,
+    worker_token: str,
+    *,
+    pid: int | None = None,
+) -> None:
+    """Atomically publish worker identity and liveness without rewriting the job."""
+    _atomic_write_json(
+        _heartbeat_path(job_id),
+        {
+            "job_id": job_id,
+            "worker_token": worker_token,
+            "pid": pid if pid is not None else os.getpid(),
+            "updated_at": _now(),
+        },
+    )
+
+
+def _load_worker_heartbeat(job_id: str) -> dict[str, Any] | None:
+    path = _heartbeat_path(job_id)
+    if not path.exists():
+        return None
+    try:
+        heartbeat = json.loads(path.read_text(encoding="utf-8"))
+        return heartbeat if isinstance(heartbeat, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def clear_worker_heartbeat(
+    job_id: str,
+    worker_token: str | None = None,
+) -> None:
+    """Remove a heartbeat, optionally only when it still belongs to this worker."""
+    path = _heartbeat_path(job_id)
+    if worker_token is not None:
+        heartbeat = _load_worker_heartbeat(job_id)
+        if heartbeat is not None and heartbeat.get("worker_token") != worker_token:
+            return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _pid_running(pid: int | None) -> bool:
@@ -174,28 +229,65 @@ def _pid_running(pid: int | None) -> bool:
         return False
 
 
+def _age_seconds(timestamp: Any) -> float | None:
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds()
+
+
+def _worker_heartbeat_is_valid(job: dict[str, Any]) -> bool:
+    heartbeat = _load_worker_heartbeat(job["id"])
+    if heartbeat is None:
+        return False
+    if not job.get("worker_token") or heartbeat.get("worker_token") != job["worker_token"]:
+        return False
+    if heartbeat.get("pid") != job.get("pid"):
+        return False
+    age = _age_seconds(heartbeat.get("updated_at"))
+    return age is not None and age <= WORKER_HEARTBEAT_MAX_AGE_SECONDS
+
+
+def _mark_active_job_failed(
+    job: dict[str, Any],
+    message: str,
+) -> dict[str, Any]:
+    latest = load_job(job["id"])
+    if latest is not None:
+        if latest.get("status") not in ACTIVE_STATUSES:
+            return latest
+        job = latest
+    job["status"] = "failed"
+    job["stage"] = "done"
+    job["finished_at"] = _now()
+    job.setdefault("errors", []).append(message)
+    clear_worker_heartbeat(job["id"])
+    save_job(job)
+    return job
+
+
 def refresh_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Mark an orphaned active job failed if its worker process disappeared."""
+    """Mark an orphaned active job failed using PID plus tokenized heartbeat."""
     if not job or job.get("status") not in ACTIVE_STATUSES:
         return job
-    if job.get("status") == "queued" and not job.get("pid"):
-        try:
-            age = datetime.now(timezone.utc) - datetime.fromisoformat(job["updated_at"])
-        except (KeyError, TypeError, ValueError):
-            age = None
-        if age is not None and age.total_seconds() > 60:
-            job["status"] = "failed"
-            job["stage"] = "done"
-            job["finished_at"] = _now()
-            job.setdefault("errors", []).append("后台导入进程未能启动")
-            save_job(job)
+    pid = job.get("pid")
+    if not pid:
+        age = _age_seconds(job.get("created_at") or job.get("updated_at"))
+        if age is not None and age > WORKER_START_TIMEOUT_SECONDS:
+            return _mark_active_job_failed(job, "后台导入进程未能启动")
         return job
-    if job.get("pid") and not _pid_running(job["pid"]):
-        job["status"] = "failed"
-        job["stage"] = "done"
-        job["finished_at"] = _now()
-        job.setdefault("errors", []).append("后台导入进程意外退出")
-        save_job(job)
+    if not _pid_running(pid):
+        return _mark_active_job_failed(job, "后台导入进程意外退出")
+    if _worker_heartbeat_is_valid(job):
+        return job
+    age = _age_seconds(job.get("started_at") or job.get("created_at"))
+    if age is None or age > WORKER_STARTUP_GRACE_SECONDS:
+        return _mark_active_job_failed(job, "后台导入进程心跳缺失、过期或身份不匹配")
     return job
 
 
@@ -272,8 +364,21 @@ def _launch_lock(kol_id: str):
             pass
 
 
-def start_import_job(kol_id: str, paths: list[str]) -> dict[str, Any]:
+def start_import_job(
+    kol_id: str,
+    paths: list[str],
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
     """Start one detached worker; return an existing active job instead of duplicating it."""
+    kols = load_kols()
+    cfg = kols.get(kol_id)
+    if cfg is None:
+        raise ValueError(f"KOL 不存在: {kol_id}")
+    if cfg.source != "youtube":
+        raise ValueError(
+            f"KOL '{kol_id}' 的来源 '{cfg.source}' 不支持本地文件导入；目前仅支持 youtube"
+        )
+
     with _launch_lock(kol_id):
         if current := active_job(kol_id):
             return current
@@ -283,9 +388,14 @@ def start_import_job(kol_id: str, paths: list[str]) -> dict[str, Any]:
 
         job_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
         created = _now()
+        resolved_db_path = Path(
+            db_path if db_path is not None else config.DB_PATH
+        ).expanduser().resolve()
         job: dict[str, Any] = {
             "id": job_id,
             "kol_id": kol_id,
+            "db_path": str(resolved_db_path),
+            "worker_token": secrets.token_urlsafe(32),
             "status": "queued",
             "stage": "ingest",
             "created_at": created,

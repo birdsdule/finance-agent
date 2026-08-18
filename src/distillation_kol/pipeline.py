@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
 from . import config
 from .config import load_kols
@@ -27,14 +28,35 @@ class DistillReport:
     errors: tuple[DistillItemError, ...] = ()
 
 
-def ingest(kol_id: str, limit: int = 20, full: bool = False,
-           files: list[str] | None = None, directory: str | None = None) -> int:
+def ingest(
+    kol_id: str,
+    limit: int = 20,
+    full: bool = False,
+    files: list[str] | None = None,
+    directory: str | None = None,
+    db_path: str | Path | None = None,
+) -> int:
     """Fetch new raw content for one KOL; returns count of new items stored."""
-    return len(ingest_days(kol_id, limit=limit, full=full, files=files, directory=directory))
+    return len(
+        ingest_days(
+            kol_id,
+            limit=limit,
+            full=full,
+            files=files,
+            directory=directory,
+            db_path=db_path,
+        )
+    )
 
 
-def ingest_days(kol_id: str, limit: int = 20, full: bool = False,
-                files: list[str] | None = None, directory: str | None = None) -> list[date]:
+def ingest_days(
+    kol_id: str,
+    limit: int = 20,
+    full: bool = False,
+    files: list[str] | None = None,
+    directory: str | None = None,
+    db_path: str | Path | None = None,
+) -> list[date]:
     """Like `ingest`, but returns the published dates of the newly-stored items
     (so callers can auto-generate a briefing for each affected day).
 
@@ -44,7 +66,7 @@ def ingest_days(kol_id: str, limit: int = 20, full: bool = False,
     cfg = load_kols()[kol_id]
     source = build_source(cfg)
     days: list[date] = []
-    with Store(config.DB_PATH) as st:
+    with Store(db_path if db_path is not None else config.DB_PATH) as st:
         known = st.existing_urls(kol_id)
         if directory:
             importer = getattr(source, "import_dir", None)
@@ -64,14 +86,17 @@ def ingest_days(kol_id: str, limit: int = 20, full: bool = False,
     return days
 
 
-def distill_report(kol_id: str) -> DistillReport:
+def distill_report(
+    kol_id: str,
+    db_path: str | Path | None = None,
+) -> DistillReport:
     """Distill pending items and report extraction failures without stopping the batch."""
     from .distill.extractor import extract_beliefs
     from .update import reconcile
 
     inserted = 0
     errors: list[DistillItemError] = []
-    with Store(config.DB_PATH) as st:
+    with Store(db_path if db_path is not None else config.DB_PATH) as st:
         for item in st.pending_raw_items(kol_id):
             try:
                 beliefs = extract_beliefs(item)
@@ -96,9 +121,9 @@ def distill_report(kol_id: str) -> DistillReport:
     return DistillReport(inserted=inserted, errors=tuple(errors))
 
 
-def distill(kol_id: str) -> int:
+def distill(kol_id: str, db_path: str | Path | None = None) -> int:
     """Extract and reconcile pending items, returning the inserted belief count."""
-    return distill_report(kol_id).inserted
+    return distill_report(kol_id, db_path=db_path).inserted
 
 
 def refresh_profile(kol_id: str):

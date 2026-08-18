@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -178,3 +178,39 @@ def test_pipeline_keeps_malformed_extraction_pending(monkeypatch, tmp_path):
     assert "extraction" in report.errors[0].message
     with Store(config.DB_PATH) as store:
         assert [item.id for item in store.pending_raw_items("yt_blogger")] == [item_id]
+
+
+def test_pipeline_uses_explicit_database_without_touching_default(monkeypatch, tmp_path):
+    selected_db = tmp_path / "selected.db"
+    default_db = tmp_path / "default.db"
+    transcript = tmp_path / "2026-08-18_selected.txt"
+    transcript.write_text("今天是八月十八日。看多 NVDA。", encoding="utf-8")
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    monkeypatch.setattr(
+        pipeline,
+        "load_kols",
+        lambda: {
+            "yt_blogger": config.KOLConfig(
+                "yt_blogger",
+                "RhinoFinance",
+                "youtube",
+            ),
+        },
+    )
+    monkeypatch.setattr(extractor, "extract_beliefs", lambda item: [])
+
+    days = pipeline.ingest_days(
+        "yt_blogger",
+        files=[str(transcript)],
+        db_path=selected_db,
+    )
+    report = pipeline.distill_report("yt_blogger", db_path=selected_db)
+
+    assert days == [date(2026, 8, 18)]
+    assert report.errors == ()
+    with Store(selected_db) as store:
+        assert store.existing_urls("yt_blogger") == {
+            "manual://yt_blogger/2026-08-18_selected.txt"
+        }
+        assert store.pending_raw_items("yt_blogger") == []
+    assert not default_db.exists()

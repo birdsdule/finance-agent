@@ -96,3 +96,32 @@ def test_build_briefing_specific_day_empty(tmp_path, monkeypatch):
     res = briefing.build_briefing("yt_blogger", day=date(2026, 1, 1), call=boom)
     assert res.day == date(2026, 1, 1) and res.video_urls == []
     assert "没有已导入的视频" in res.text
+
+
+def test_briefing_uses_explicit_database_without_touching_default(tmp_path, monkeypatch):
+    selected_db = tmp_path / "selected.db"
+    default_db = tmp_path / "default.db"
+    _seed(selected_db)
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(
+        briefing,
+        "load_kols",
+        lambda: {
+            "yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube"),
+        },
+    )
+
+    result = briefing.build_briefing(
+        "yt_blogger",
+        call=lambda *args, **kwargs: "selected database briefing",
+        db_path=selected_db,
+    )
+
+    assert briefing.available_days("yt_blogger", db_path=selected_db) == [
+        date(2026, 8, 3),
+        date(2026, 7, 1),
+    ]
+    assert result.day == date(2026, 8, 3)
+    assert result.text == "selected database briefing"
+    assert not default_db.exists()
