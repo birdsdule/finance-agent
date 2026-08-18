@@ -453,6 +453,13 @@ class DiagnosticPage:
         assert selector == "body"
         return DiagnosticBody()
 
+    def content(self):
+        return (
+            '<html><body><a id="ytdl_link_18" class="format-link" '
+            'href="https://r1.googlevideo.com/videoplayback?signature=dom-secret'
+            '&token=dom-token">MP4</a><div id="download-panel"></div></body></html>'
+        )
+
 
 def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     artifacts = write_download_diagnostic(
@@ -476,7 +483,12 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     assert "bearer-secret" not in text
     assert "signed-value" not in text
     assert "query-secret" not in text
+    assert "dom-secret" not in text
+    assert "dom-token" not in text
     assert "googlevideo.com/videoplayback?" not in text
+    assert 'id="ytdl_link_18"' in text
+    assert 'id="download-panel"' in text
+    assert "Bounded DOM structure excerpt:" in text
     assert "<redacted>" in text
 
 
@@ -502,6 +514,41 @@ class FakeContext:
 
     def close(self):
         self.closed = True
+
+
+class FakeDownload:
+    def __init__(
+        self,
+        source,
+        *,
+        suggested_filename="extension-output.mp4",
+        failure=None,
+        path_error=None,
+    ):
+        self.source = Path(source) if source is not None else None
+        self.suggested_filename = suggested_filename
+        self.failure_message = failure
+        self.path_error = path_error
+        self.failure_calls = 0
+        self.path_calls = 0
+        self.save_as_calls = []
+
+    def failure(self):
+        self.failure_calls += 1
+        return self.failure_message
+
+    def path(self):
+        self.path_calls += 1
+        if self.path_error is not None:
+            raise self.path_error
+        return self.source
+
+    def save_as(self, path):
+        destination = Path(path)
+        self.save_as_calls.append(destination)
+        if self.source is None:
+            raise RuntimeError("no source")
+        destination.write_bytes(self.source.read_bytes())
 
 
 def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_path):
@@ -635,11 +682,15 @@ class DownloadPage:
         anchor_download=None,
         downloaded_filename="extension-output.mp4",
         emit_download_event=True,
+        event_download=None,
+        write_download_file=True,
     ):
         self.download_dir = download_dir
         self.available = set(available)
         self.downloaded_filename = downloaded_filename
         self.emit_download_event = emit_download_event
+        self.event_download = event_download
+        self.write_download_file = write_download_file
         self.goto_call = None
         self.wait_calls = []
         self.handlers = {}
@@ -678,6 +729,9 @@ class DownloadPage:
     def locator(self, selector):
         return DiagnosticBody()
 
+    def content(self):
+        return '<html><body><button id="ytdl_btn"></button></body></html>'
+
     def screenshot(self, *, path, **kwargs):
         Path(path).write_bytes(b"png")
 
@@ -688,10 +742,209 @@ class DownloadPage:
         self.clicked_format = selector
         self.download_dir.mkdir(parents=True, exist_ok=True)
         downloaded = self.download_dir / self.downloaded_filename
-        downloaded.write_bytes(b"x" * 30)
+        if self.write_download_file:
+            downloaded.write_bytes(b"x" * 30)
         handler = self.handlers.get("download")
         if handler is not None and self.emit_download_event:
-            handler(SimpleNamespace(suggested_filename=self.downloaded_filename))
+            handler(
+                self.event_download
+                or FakeDownload(
+                    downloaded,
+                    suggested_filename=self.downloaded_filename,
+                )
+            )
+
+
+def _download_from_test_page(tmp_path, page, *, clock=None):
+    settings = _settings(tmp_path)
+    edge = tmp_path / "msedge.exe"
+    edge.write_bytes(b"edge")
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True, exist_ok=True)
+    manager = FakePlaywrightManager()
+    context = FakeContext(page)
+    options = {}
+    if clock is not None:
+        options.update(monotonic=clock.monotonic, sleep=clock.sleep)
+
+    with EdgeDownloader(
+        settings,
+        download_dir=page.download_dir,
+        minimum_file_size=10,
+        edge_path=edge,
+        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+        **options,
+    ) as downloader:
+        return downloader.download(_video())
+
+
+def test_downloader_consumes_guid_event_path_without_directory_polling(
+    tmp_path,
+    monkeypatch,
+):
+    download_dir = tmp_path / "downloads"
+    event_source = tmp_path / "playwright-artifacts" / "6d54a77d8dbd4bd0"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 30)
+    event_download = FakeDownload(
+        event_source,
+        suggested_filename="selected-format.mp4",
+    )
+    page = DownloadPage(
+        download_dir,
+        event_download=event_download,
+        write_download_file=False,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "poll_for_completed_download",
+        lambda *args, **kwargs: pytest.fail("event-backed download must not poll"),
+    )
+
+    result = _download_from_test_page(tmp_path, page)
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+    assert result.read_bytes() == b"x" * 30
+    assert event_download.failure_calls == 1
+    assert event_download.path_calls == 1
+    assert not event_source.exists()
+
+
+def test_downloader_uses_save_as_when_event_path_is_unavailable(tmp_path):
+    download_dir = tmp_path / "downloads"
+    event_source = tmp_path / "playwright-artifacts" / "remote-download"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 30)
+    event_download = FakeDownload(
+        event_source,
+        suggested_filename="selected-format.mp4",
+        path_error=RuntimeError("path is unavailable for remote browser"),
+    )
+    page = DownloadPage(
+        download_dir,
+        event_download=event_download,
+        write_download_file=False,
+    )
+
+    result = _download_from_test_page(tmp_path, page)
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+    assert result.read_bytes() == b"x" * 30
+    assert len(event_download.save_as_calls) == 1
+    assert event_download.save_as_calls[0].parent == download_dir
+    assert event_download.save_as_calls[0].suffix == ".mp4"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        ("canceled", "download_cancelled"),
+        ("net::ERR_CONNECTION_RESET", "download_event_failed"),
+    ],
+)
+def test_downloader_handles_failed_or_cancelled_event_explicitly(
+    tmp_path,
+    monkeypatch,
+    failure,
+    expected_code,
+):
+    download_dir = tmp_path / "downloads"
+    event_download = FakeDownload(
+        None,
+        suggested_filename="selected-format.mp4",
+        failure=failure,
+    )
+    page = DownloadPage(
+        download_dir,
+        event_download=event_download,
+        write_download_file=False,
+    )
+    monkeypatch.setattr(
+        downloader_module,
+        "poll_for_completed_download",
+        lambda *args, **kwargs: pytest.fail("failed event must not poll"),
+    )
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page)
+
+    assert exc_info.value.code == expected_code
+    assert exc_info.value.retryable is True
+    assert event_download.path_calls == 0
+
+
+def test_downloader_rejects_non_mp4_event_suggestion(tmp_path):
+    download_dir = tmp_path / "downloads"
+    event_source = tmp_path / "playwright-artifacts" / "guid"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 30)
+    page = DownloadPage(
+        download_dir,
+        event_download=FakeDownload(
+            event_source,
+            suggested_filename="unexpected.webm",
+        ),
+        write_download_file=False,
+    )
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        _download_from_test_page(tmp_path, page)
+
+    assert exc_info.value.code == "extension_incompatible"
+    assert exc_info.value.retryable is False
+    assert event_source.is_file()
+
+
+def test_downloader_rejects_undersized_event_path(tmp_path):
+    download_dir = tmp_path / "downloads"
+    event_source = tmp_path / "playwright-artifacts" / "guid"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 5)
+    page = DownloadPage(
+        download_dir,
+        event_download=FakeDownload(
+            event_source,
+            suggested_filename="selected-format.mp4",
+        ),
+        write_download_file=False,
+    )
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page)
+
+    assert exc_info.value.code == "download_incomplete"
+    assert event_source.is_file()
+
+
+def test_downloader_consumes_event_that_arrives_during_polling_fallback(tmp_path):
+    download_dir = tmp_path / "downloads"
+    event_source = tmp_path / "playwright-artifacts" / "late-guid"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 30)
+    event_download = FakeDownload(
+        event_source,
+        suggested_filename="selected-format.mp4",
+    )
+    page = DownloadPage(
+        download_dir,
+        emit_download_event=False,
+        write_download_file=False,
+    )
+
+    def emit_event(sleep_count):
+        if sleep_count == 1:
+            page.handlers["download"](event_download)
+
+    clock = FakeClock(emit_event)
+
+    result = _download_from_test_page(tmp_path, page, clock=clock)
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+    assert event_download.failure_calls == 1
+    assert event_download.path_calls == 1
+    assert clock.sleep_count == 1
 
 
 def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(tmp_path):
@@ -850,12 +1103,25 @@ def test_finalize_rejects_non_mp4_without_renaming_it(tmp_path):
     assert not (tmp_path / f"{VIDEO_ID}_Daily market update.mp4").exists()
 
 
-def test_finalize_permission_error_is_non_retryable_filesystem_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "replace_error",
+    [
+        PermissionError("access denied"),
+        OSError(18, "invalid cross-device link"),
+        OSError(5, "device I/O error"),
+    ],
+)
+def test_finalize_move_errors_are_non_retryable_filesystem_errors(
+    tmp_path,
+    monkeypatch,
+    replace_error,
+):
     source = tmp_path / "extension-output.mp4"
     source.write_bytes(b"x" * 30)
+    target = tmp_path / f"{VIDEO_ID}_Daily market update.mp4"
 
     def deny_replace(source_path, target_path):
-        raise PermissionError("access denied")
+        raise replace_error
 
     monkeypatch.setattr(downloader_module.os, "replace", deny_replace)
 
@@ -869,6 +1135,8 @@ def test_finalize_permission_error_is_non_retryable_filesystem_error(tmp_path, m
 
     assert exc_info.value.code == "download_directory_unwritable"
     assert exc_info.value.retryable is False
+    assert str(source) in str(exc_info.value)
+    assert str(target) in str(exc_info.value)
     assert source.is_file()
 
 

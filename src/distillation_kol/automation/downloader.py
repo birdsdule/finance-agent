@@ -107,6 +107,12 @@ class FileSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class CompletedDownload:
+    path: Path
+    trusted_mp4: bool
+
+
+@dataclass(frozen=True, slots=True)
 class DownloadDiagnostic:
     screenshot_path: Path | None
     text_path: Path
@@ -313,6 +319,7 @@ def poll_for_completed_download(
     sleep: Callable[[float], None] = time.sleep,
     preferred_names: Callable[[], Iterable[str]] | None = None,
     expected_filenames: Iterable[str] = (),
+    completed_event_path: Callable[[], Path | None] | None = None,
 ) -> Path:
     """Wait for an expected newly created or changed MP4 to become safely complete."""
     if minimum_file_size < 0:
@@ -325,6 +332,10 @@ def poll_for_completed_download(
     deadline = monotonic() + timeout_seconds
     stable: dict[Path, tuple[int, float]] = {}
     while True:
+        if completed_event_path is not None:
+            event_path = completed_event_path()
+            if event_path is not None:
+                return event_path
         now = monotonic()
         current = snapshot_download_directory(directory)
         trusted = set(expected)
@@ -429,8 +440,10 @@ def write_download_diagnostic(
             screenshot_error = f"\nScreenshot error: {type(exc).__name__}: {exc}"
 
     current_url = _safe_page_url(page)
-    body_text = _bounded_page_text(page, max_text_chars)
-    details = (
+    excerpt_chars = max(max_text_chars // 2, 1)
+    dom_summary = _bounded_page_dom(page, excerpt_chars)
+    body_text = _bounded_page_text(page, excerpt_chars)
+    header = (
         f"Timestamp: {timestamp.isoformat()}\n"
         f"Video ID: {safe_video_id}\n"
         f"Edge version: {edge_version or 'unknown'}\n"
@@ -438,6 +451,11 @@ def write_download_diagnostic(
         f"Current URL: {current_url}\n"
         f"Error: {type(error).__name__}: {error}"
         f"{screenshot_error}\n"
+    )
+    details = (
+        f"{header}"
+        "Bounded DOM structure excerpt:\n"
+        f"{dom_summary}\n"
         "Visible page text excerpt:\n"
         f"{body_text}"
     )
@@ -599,10 +617,11 @@ class EdgeDownloader:
             page = self._page_factory(self.context)
             downloaded = self._download_from_page(page, video)
             return _atomic_finalize_download(
-                downloaded,
+                downloaded.path,
                 self.download_dir,
                 video,
                 minimum_file_size=self.minimum_file_size,
+                trusted_mp4=downloaded.trusted_mp4,
             )
         except DownloaderError as exc:
             self._write_failure_diagnostic(page, video, exc)
@@ -619,7 +638,7 @@ class EdgeDownloader:
                 with suppress(Exception):
                     page.close()
 
-    def _download_from_page(self, page: Any, video: PlaylistVideo) -> Path:
+    def _download_from_page(self, page: Any, video: PlaylistVideo) -> CompletedDownload:
         watch_url = f"https://www.youtube.com/watch?v={video.video_id}"
         try:
             page.goto(
@@ -648,7 +667,7 @@ class EdgeDownloader:
                 f"for video {video.video_id} within the configured selector timeout: {exc}",
             ) from exc
 
-        _, link = select_download_format(
+        selected_selector, link = select_download_format(
             page,
             timeout_ms=self.settings.selector_wait_seconds * 1000,
         )
@@ -658,9 +677,27 @@ class EdgeDownloader:
             expected_filenames.append(anchor_filename)
         before = snapshot_download_directory(self.download_dir)
         observed_downloads: list[Any] = []
+        consumed_downloads = 0
+        trusted_event_paths: set[Path] = set()
 
         def capture_download(download: Any) -> None:
             observed_downloads.append(download)
+
+        def completed_event_path() -> Path | None:
+            nonlocal consumed_downloads
+            if consumed_downloads >= len(observed_downloads):
+                return None
+            download = observed_downloads[consumed_downloads]
+            consumed_downloads += 1
+            event_path = _consume_playwright_download(
+                download,
+                selected_selector=selected_selector,
+                download_dir=self.download_dir,
+                video=video,
+                minimum_file_size=self.minimum_file_size,
+            )
+            trusted_event_paths.add(event_path)
+            return event_path
 
         event_attached = False
         with suppress(Exception):
@@ -674,7 +711,10 @@ class EdgeDownloader:
                     "format_click_failed",
                     f"The selected Video downloader format link could not be clicked: {exc}",
                 ) from exc
-            return poll_for_completed_download(
+            event_path = completed_event_path()
+            if event_path is not None:
+                return CompletedDownload(event_path, trusted_mp4=True)
+            downloaded_path = poll_for_completed_download(
                 self.download_dir,
                 before,
                 minimum_file_size=self.minimum_file_size,
@@ -684,6 +724,11 @@ class EdgeDownloader:
                 sleep=self._sleep,
                 preferred_names=lambda: _suggested_download_names(observed_downloads),
                 expected_filenames=expected_filenames,
+                completed_event_path=completed_event_path,
+            )
+            return CompletedDownload(
+                downloaded_path,
+                trusted_mp4=downloaded_path in trusted_event_paths,
             )
         finally:
             if event_attached:
@@ -1044,11 +1089,122 @@ def _sync_playwright_factory() -> Any:
 def _suggested_download_names(downloads: Iterable[Any]) -> list[str]:
     names: list[str] = []
     for download in downloads:
-        with suppress(Exception):
-            suggested = download.suggested_filename
-            if isinstance(suggested, str) and suggested:
-                names.append(suggested)
+        suggested = _suggested_download_filename(download)
+        if suggested is not None:
+            names.append(suggested)
     return names
+
+
+def _suggested_download_filename(download: Any) -> str | None:
+    with suppress(Exception):
+        suggested = download.suggested_filename
+        if isinstance(suggested, str) and suggested.strip():
+            return suggested
+    return None
+
+
+def _consume_playwright_download(
+    download: Any,
+    *,
+    selected_selector: str,
+    download_dir: Path,
+    video: PlaylistVideo,
+    minimum_file_size: int,
+) -> Path:
+    failure_reader = getattr(download, "failure", None)
+    if not callable(failure_reader):
+        raise DownloaderRetryableError(
+            "download_event_invalid",
+            "Playwright emitted a download event without a failure() status API.",
+        )
+    try:
+        failure = failure_reader()
+    except Exception as exc:
+        raise DownloaderRetryableError(
+            "download_event_status_failed",
+            f"Playwright could not determine whether the download completed: {exc}",
+        ) from exc
+    if failure:
+        failure_text = _redact_sensitive_text(str(failure))[:500]
+        cancelled = "cancel" in failure_text.casefold()
+        raise DownloaderRetryableError(
+            "download_cancelled" if cancelled else "download_event_failed",
+            (
+                "Playwright reported that the selected video download was cancelled: "
+                if cancelled
+                else "Playwright reported that the selected video download failed: "
+            )
+            + failure_text,
+        )
+
+    suggested_filename = _suggested_download_filename(download)
+    suggested_suffix = (
+        Path(suggested_filename).suffix.casefold()
+        if suggested_filename is not None
+        else ""
+    )
+    if selected_selector not in {ITAG_18_SELECTOR, ITAG_22_SELECTOR} or (
+        suggested_suffix and suggested_suffix != ".mp4"
+    ):
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            "The selected progressive MP4 link produced a non-MP4 Playwright download "
+            f"({suggested_filename or 'no suggested filename'}). The extension format "
+            "mapping has changed and must be updated before retrying.",
+        )
+
+    path_reader = getattr(download, "path", None)
+    path_error: Exception | None = None
+    if callable(path_reader):
+        try:
+            raw_path = path_reader()
+        except Exception as exc:
+            path_error = exc
+        else:
+            if raw_path is not None:
+                event_path = Path(raw_path)
+                _validate_completed_download(
+                    event_path,
+                    download_dir,
+                    video,
+                    minimum_file_size=minimum_file_size,
+                    trusted_mp4=True,
+                )
+                return event_path
+
+    save_as = getattr(download, "save_as", None)
+    if callable(save_as):
+        saved_path = download_dir / f".dkol-playwright-{uuid4().hex}.mp4"
+        try:
+            save_as(str(saved_path))
+        except OSError as exc:
+            raise DownloaderConfigError(
+                "download_directory_unwritable",
+                "Playwright could not save the completed download to the controlled "
+                f"MP4 path {saved_path}: {exc}",
+            ) from exc
+        except Exception as exc:
+            path_context = f" after path() failed with {path_error}" if path_error else ""
+            raise DownloaderRetryableError(
+                "download_event_save_failed",
+                "Playwright could not materialize the completed video download at "
+                f"{saved_path}{path_context}: {exc}",
+            ) from exc
+        _validate_completed_download(
+            saved_path,
+            download_dir,
+            video,
+            minimum_file_size=minimum_file_size,
+            trusted_mp4=True,
+        )
+        return saved_path
+
+    path_context = f": {path_error}" if path_error else ""
+    raise DownloaderRetryableError(
+        "download_event_path_unavailable",
+        "Playwright completed the selected download but exposed neither a usable path() "
+        f"nor save_as() result{path_context}",
+    )
 
 
 def _normalized_mp4_names(names: Iterable[str]) -> set[str]:
@@ -1090,38 +1246,15 @@ def _atomic_finalize_download(
     video: PlaylistVideo,
     *,
     minimum_file_size: int,
+    trusted_mp4: bool = False,
 ) -> Path:
-    if source.suffix.casefold() != ".mp4":
-        raise DownloaderRetryableError(
-            "download_incomplete",
-            f"The downloaded file for {video.video_id} is not an MP4 and was not renamed.",
-        )
-    try:
-        source_stat = source.stat()
-        if not stat.S_ISREG(source_stat.st_mode):
-            raise DownloaderRetryableError(
-                "download_incomplete",
-                f"The downloaded file for {video.video_id} is not a complete MP4.",
-            )
-        if (
-            source_stat.st_size <= minimum_file_size
-            or _has_incomplete_companion(source)
-        ):
-            raise DownloaderRetryableError(
-                "download_incomplete",
-                f"The downloaded file for {video.video_id} is not a complete MP4.",
-            )
-    except PermissionError as exc:
-        raise DownloaderConfigError(
-            "download_directory_unwritable",
-            "The completed MP4 cannot be accessed for finalization. Grant the automation "
-            f"account read, rename, and delete permission in {download_dir}: {exc}",
-        ) from exc
-    except OSError as exc:
-        raise DownloaderRetryableError(
-            "download_incomplete",
-            f"Cannot validate the downloaded file for {video.video_id}: {exc}",
-        ) from exc
+    _validate_completed_download(
+        source,
+        download_dir,
+        video,
+        minimum_file_size=minimum_file_size,
+        trusted_mp4=trusted_mp4,
+    )
 
     title = sanitize_windows_title(video.title)
     base = download_dir / f"{video.video_id}_{title}.mp4"
@@ -1150,29 +1283,22 @@ def _atomic_finalize_download(
         except OSError as exc:
             raise DownloaderConfigError(
                 "download_directory_unwritable",
-                "The completed MP4 cannot reserve a destination filename. Grant the "
-                f"automation account write permission in {download_dir}: {exc}",
+                "The completed MP4 cannot reserve destination "
+                f"{target} for source {source}. Grant the automation account write "
+                f"permission in {download_dir}: {exc}",
             ) from exc
         try:
             os.replace(source, target)
             return target
-        except PermissionError as exc:
+        except OSError as exc:
             with suppress(OSError):
                 if target.exists() and target.stat().st_size == 0:
                     target.unlink()
             raise DownloaderConfigError(
                 "download_directory_unwritable",
-                "The completed MP4 could not be atomically renamed. Grant the automation "
-                f"account rename and delete permission in {download_dir}: {exc}",
-            ) from exc
-        except OSError as exc:
-            with suppress(OSError):
-                if target.exists() and target.stat().st_size == 0:
-                    target.unlink()
-            raise DownloaderRetryableError(
-                "download_finalize_failed",
-                "The completed video could not be atomically renamed inside the import "
-                f"directory {download_dir}: {exc}",
+                "The completed MP4 could not be atomically moved from "
+                f"{source} to {target}. Verify both paths are on compatible writable "
+                f"filesystems and grant rename/delete permission: {exc}",
             ) from exc
     raise DownloaderConfigError(
         "download_destination_collision",
@@ -1180,6 +1306,48 @@ def _atomic_finalize_download(
         f"{_MAX_FINALIZE_COLLISIONS} collisions. Remove stale files for "
         f"{video.video_id} from {download_dir} before retrying.",
     )
+
+
+def _validate_completed_download(
+    source: Path,
+    download_dir: Path,
+    video: PlaylistVideo,
+    *,
+    minimum_file_size: int,
+    trusted_mp4: bool,
+) -> None:
+    if not trusted_mp4 and source.suffix.casefold() != ".mp4":
+        raise DownloaderRetryableError(
+            "download_incomplete",
+            f"The downloaded file {source} for {video.video_id} is not an MP4.",
+        )
+    try:
+        source_stat = source.stat()
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise DownloaderRetryableError(
+                "download_incomplete",
+                f"The downloaded file for {video.video_id} is not a complete MP4.",
+            )
+        if (
+            source_stat.st_size <= minimum_file_size
+            or _has_incomplete_companion(source)
+        ):
+            raise DownloaderRetryableError(
+                "download_incomplete",
+                f"The downloaded file for {video.video_id} is not a complete MP4.",
+            )
+    except PermissionError as exc:
+        raise DownloaderConfigError(
+            "download_directory_unwritable",
+            f"The completed MP4 source {source} cannot be accessed for finalization. "
+            "Grant the automation account read, rename, and delete permission in "
+            f"{download_dir}: {exc}",
+        ) from exc
+    except OSError as exc:
+        raise DownloaderRetryableError(
+            "download_incomplete",
+            f"Cannot validate downloaded source {source} for {video.video_id}: {exc}",
+        ) from exc
 
 
 def _safe_page_url(page: Any | None) -> str:
@@ -1212,6 +1380,39 @@ def _bounded_page_text(page: Any | None, limit: int) -> str:
     except Exception as exc:
         return f"unavailable ({type(exc).__name__})"
     return str(text)[:limit]
+
+
+def _bounded_page_dom(page: Any | None, limit: int) -> str:
+    if page is None:
+        return "unavailable"
+    try:
+        html = str(page.content())
+    except Exception as exc:
+        return f"unavailable ({type(exc).__name__})"
+    tags = re.findall(r"<[A-Za-z][^<>]{0,2048}>", html)
+    prioritized = [
+        *(
+            tag
+            for tag in tags
+            if re.search(r"\bid\s*=", tag, flags=re.IGNORECASE)
+        ),
+        *(
+            tag
+            for tag in tags
+            if not re.search(r"\bid\s*=", tag, flags=re.IGNORECASE)
+        ),
+    ]
+    fragments: list[str] = []
+    seen: set[str] = set()
+    for tag in prioritized:
+        redacted = _redact_sensitive_text(tag)
+        if redacted in seen:
+            continue
+        seen.add(redacted)
+        fragments.append(redacted)
+        if sum(len(fragment) + 1 for fragment in fragments) >= limit:
+            break
+    return "\n".join(fragments)[:limit] or "unavailable"
 
 
 def _redact_sensitive_text(value: str) -> str:
