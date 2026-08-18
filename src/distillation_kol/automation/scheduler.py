@@ -1,0 +1,620 @@
+"""Windows Task Scheduler integration for daily YouTube automation."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import ntpath
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree
+
+from .. import config
+
+TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+TASK_ACTION_ARGUMENTS = "-m distillation_kol.cli automate youtube-daily"
+TASK_EXECUTION_TIME_LIMIT = "PT2H"
+_STATUS_TASK_NAME_ENV = "DKOL_SCHEDULER_TASK_NAME"
+_MAX_COMMAND_OUTPUT = 4_000
+
+Runner = Callable[..., Any]
+
+ElementTree.register_namespace("", TASK_NAMESPACE)
+
+
+class SchedulerError(RuntimeError):
+    """A Task Scheduler operation failed safely."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        stdout: object = "",
+        stderr: object = "",
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = _safe_command_output(stdout)
+        self.stderr = _safe_command_output(stderr)
+        details = []
+        if self.stdout:
+            details.append(f"stdout: {self.stdout}")
+        if self.stderr:
+            details.append(f"stderr: {self.stderr}")
+        suffix = f" ({'; '.join(details)})" if details else ""
+        super().__init__(f"{message}{suffix}")
+
+
+class UnsupportedPlatformError(SchedulerError):
+    """Task Scheduler operations are available only on Windows."""
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledTaskStatus:
+    """Current registration and run information for the automation task."""
+
+    installed: bool
+    enabled: bool | None = None
+    state: str | None = None
+    next_run_time: datetime | None = None
+    last_run_time: datetime | None = None
+    last_result: int | None = None
+
+
+def generate_scheduled_task_xml(
+    settings: config.AutomationSettings | None = None,
+    now: datetime | None = None,
+    *,
+    user_sid: str | None = None,
+    executable: str | Path | None = None,
+    working_directory: str | Path | None = None,
+) -> str:
+    """Build a Task Scheduler 1.4 XML definition without registering it."""
+    resolved = config.load_automation_settings() if settings is None else settings
+    sid = user_sid
+    if sid is None:
+        _require_windows()
+        sid = _current_user_sid()
+
+    start_boundary = _next_start_boundary(resolved, now)
+    executable_path = _absolute_path(sys.executable if executable is None else executable)
+    working_path = _absolute_path(
+        config.ROOT if working_directory is None else working_directory
+    )
+
+    task = ElementTree.Element(_tag("Task"), {"version": "1.4"})
+    registration = ElementTree.SubElement(task, _tag("RegistrationInfo"))
+    _text_element(
+        registration,
+        "Description",
+        (
+            f'Distillation KOL scheduled task "{resolved.scheduler_task_name}" '
+            f"for YouTube playlist {resolved.playlist_url}."
+        ),
+    )
+
+    triggers = ElementTree.SubElement(task, _tag("Triggers"))
+    _append_schedule_triggers(triggers, resolved, start_boundary)
+
+    principals = ElementTree.SubElement(task, _tag("Principals"))
+    principal = ElementTree.SubElement(principals, _tag("Principal"), {"id": "Author"})
+    _text_element(principal, "UserId", sid)
+    _text_element(principal, "LogonType", "InteractiveToken")
+    _text_element(principal, "RunLevel", "LeastPrivilege")
+
+    task_settings = ElementTree.SubElement(task, _tag("Settings"))
+    _text_element(task_settings, "MultipleInstancesPolicy", "IgnoreNew")
+    _text_element(task_settings, "DisallowStartIfOnBatteries", "false")
+    _text_element(task_settings, "StopIfGoingOnBatteries", "false")
+    _text_element(task_settings, "AllowHardTerminate", "true")
+    _text_element(task_settings, "StartWhenAvailable", "true")
+    _text_element(task_settings, "RunOnlyIfNetworkAvailable", "false")
+    idle = ElementTree.SubElement(task_settings, _tag("IdleSettings"))
+    _text_element(idle, "StopOnIdleEnd", "false")
+    _text_element(idle, "RestartOnIdle", "false")
+    _text_element(task_settings, "AllowStartOnDemand", "true")
+    _text_element(task_settings, "Enabled", "true")
+    _text_element(task_settings, "Hidden", "false")
+    _text_element(task_settings, "RunOnlyIfIdle", "false")
+    _text_element(task_settings, "DisallowStartOnRemoteAppSession", "false")
+    _text_element(task_settings, "UseUnifiedSchedulingEngine", "true")
+    _text_element(task_settings, "WakeToRun", "true")
+    _text_element(task_settings, "ExecutionTimeLimit", TASK_EXECUTION_TIME_LIMIT)
+    _text_element(task_settings, "Priority", "7")
+
+    actions = ElementTree.SubElement(task, _tag("Actions"), {"Context": "Author"})
+    action = ElementTree.SubElement(actions, _tag("Exec"))
+    _text_element(action, "Command", executable_path)
+    _text_element(action, "Arguments", TASK_ACTION_ARGUMENTS)
+    _text_element(action, "WorkingDirectory", working_path)
+
+    body = ElementTree.tostring(task, encoding="unicode", short_empty_elements=False)
+    return f'<?xml version="1.0" encoding="utf-8"?>\n{body}'
+
+
+def install_scheduled_task(
+    settings: config.AutomationSettings | None = None,
+    now: datetime | None = None,
+    *,
+    runner: Runner = subprocess.run,
+) -> None:
+    """Register or replace the current user's daily automation task."""
+    _require_windows()
+    resolved = config.load_automation_settings() if settings is None else settings
+    xml_text = generate_scheduled_task_xml(
+        resolved,
+        now=now,
+        user_sid=_current_user_sid(),
+    )
+
+    with _secure_task_xml(xml_text) as xml_path:
+        try:
+            result = _invoke(
+                runner,
+                [
+                    _windows_tool("schtasks.exe"),
+                    "/Create",
+                    "/TN",
+                    resolved.scheduler_task_name,
+                    "/XML",
+                    str(xml_path),
+                    "/F",
+                ],
+            )
+        except SchedulerError as exc:
+            raise SchedulerError(
+                "Task registration failed because schtasks could not be started. "
+                "Run from an interactive Windows user session and verify Task "
+                "Scheduler availability; this tool does not request elevation. "
+                f"{exc}"
+            ) from exc
+        if result.returncode != 0:
+            raise SchedulerError(
+                "Task registration failed. Run from an interactive Windows user "
+                "session and verify Task Scheduler permissions; this tool does not "
+                "request elevation.",
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
+
+
+def uninstall_scheduled_task(
+    settings: config.AutomationSettings | None = None,
+    *,
+    runner: Runner = subprocess.run,
+) -> bool:
+    """Remove only the registered task; return false when it is already absent."""
+    _require_windows()
+    resolved = config.load_automation_settings() if settings is None else settings
+    if not get_scheduled_task_status(resolved, runner=runner).installed:
+        return False
+
+    result = _invoke(
+        runner,
+        [
+            _windows_tool("schtasks.exe"),
+            "/Delete",
+            "/TN",
+            resolved.scheduler_task_name,
+            "/F",
+        ],
+    )
+    if result.returncode != 0:
+        try:
+            missing_after_failure = not get_scheduled_task_status(
+                resolved,
+                runner=runner,
+            ).installed
+        except SchedulerError:
+            missing_after_failure = False
+        if missing_after_failure:
+            return False
+        raise SchedulerError(
+            "Task removal failed; automation state and downloads were not changed.",
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+    return True
+
+
+def get_scheduled_task_status(
+    settings: config.AutomationSettings | None = None,
+    *,
+    runner: Runner = subprocess.run,
+) -> ScheduledTaskStatus:
+    """Read task status through locale-independent Task Scheduler COM properties."""
+    _require_windows()
+    resolved = config.load_automation_settings() if settings is None else settings
+    environment = os.environ.copy()
+    environment[_STATUS_TASK_NAME_ENV] = resolved.scheduler_task_name
+    result = _invoke(
+        runner,
+        [
+            _windows_powershell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _STATUS_POWERSHELL,
+        ],
+        env=environment,
+    )
+    if result.returncode != 0:
+        raise SchedulerError(
+            "Task Scheduler status query failed.",
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+    return _parse_status(result.stdout)
+
+
+def _append_schedule_triggers(
+    parent: ElementTree.Element,
+    settings: config.AutomationSettings,
+    start_boundary: datetime,
+) -> None:
+    start_minutes = settings.daily_start.hour * 60 + settings.daily_start.minute
+    end_minutes = settings.daily_end.hour * 60 + settings.daily_end.minute
+    window_minutes = end_minutes - start_minutes
+    repeated_minutes = (window_minutes // settings.repeat_minutes) * settings.repeat_minutes
+
+    trigger = _calendar_trigger(parent, start_boundary)
+    if repeated_minutes:
+        repetition = ElementTree.Element(_tag("Repetition"))
+        _text_element(
+            repetition,
+            "Interval",
+            _iso_duration(settings.repeat_minutes),
+        )
+        _text_element(repetition, "Duration", _iso_duration(repeated_minutes))
+        _text_element(repetition, "StopAtDurationEnd", "false")
+        trigger.insert(0, repetition)
+
+    if repeated_minutes != window_minutes:
+        final_boundary = datetime.combine(start_boundary.date(), settings.daily_end)
+        _calendar_trigger(parent, final_boundary)
+
+
+def _calendar_trigger(
+    parent: ElementTree.Element,
+    boundary: datetime,
+) -> ElementTree.Element:
+    trigger = ElementTree.SubElement(parent, _tag("CalendarTrigger"))
+    _text_element(trigger, "StartBoundary", boundary.isoformat(timespec="seconds"))
+    _text_element(trigger, "Enabled", "true")
+    schedule = ElementTree.SubElement(trigger, _tag("ScheduleByDay"))
+    _text_element(schedule, "DaysInterval", "1")
+    return trigger
+
+
+def _next_start_boundary(
+    settings: config.AutomationSettings,
+    now: datetime | None,
+) -> datetime:
+    current = datetime.now() if now is None else now
+    if current.tzinfo is not None:
+        current = current.astimezone().replace(tzinfo=None)
+    boundary = datetime.combine(current.date(), settings.daily_start)
+    if current > boundary:
+        boundary += timedelta(days=1)
+    return boundary
+
+
+def _iso_duration(minutes: int) -> str:
+    hours, remaining_minutes = divmod(minutes, 60)
+    parts = ["PT"]
+    if hours:
+        parts.append(f"{hours}H")
+    if remaining_minutes:
+        parts.append(f"{remaining_minutes}M")
+    return "".join(parts)
+
+
+def _absolute_path(value: str | Path) -> str:
+    return str(Path(value).expanduser().resolve())
+
+
+def _tag(name: str) -> str:
+    return f"{{{TASK_NAMESPACE}}}{name}"
+
+
+def _text_element(
+    parent: ElementTree.Element,
+    name: str,
+    value: object,
+) -> ElementTree.Element:
+    element = ElementTree.SubElement(parent, _tag(name))
+    element.text = str(value)
+    return element
+
+
+def _require_windows() -> None:
+    if sys.platform != "win32":
+        raise UnsupportedPlatformError(
+            "Windows Task Scheduler is supported only on Windows."
+        )
+
+
+def _current_user_sid() -> str:
+    """Return the current process token's SID without launching another process."""
+    from ctypes import wintypes
+
+    token_query = 0x0008
+    token_user_class = 1
+    error_insufficient_buffer = 122
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [
+            ("sid", wintypes.LPVOID),
+            ("attributes", wintypes.DWORD),
+        ]
+
+    class TokenUser(ctypes.Structure):
+        _fields_ = [("user", SidAndAttributes)]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    token = wintypes.HANDLE()
+    sid_string = wintypes.LPWSTR()
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.LPVOID]
+    kernel32.LocalFree.restype = wintypes.LPVOID
+
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(),
+        token_query,
+        ctypes.byref(token),
+    ):
+        raise SchedulerError(
+            f"Could not read the current Windows user token (error {ctypes.get_last_error()})."
+        )
+
+    try:
+        required = wintypes.DWORD()
+        advapi32.GetTokenInformation(
+            token,
+            token_user_class,
+            None,
+            0,
+            ctypes.byref(required),
+        )
+        if ctypes.get_last_error() != error_insufficient_buffer:
+            raise SchedulerError(
+                "Could not determine the current Windows user SID buffer size "
+                f"(error {ctypes.get_last_error()})."
+            )
+        buffer = ctypes.create_string_buffer(required.value)
+        if not advapi32.GetTokenInformation(
+            token,
+            token_user_class,
+            buffer,
+            required,
+            ctypes.byref(required),
+        ):
+            raise SchedulerError(
+                f"Could not read the current Windows user SID (error {ctypes.get_last_error()})."
+            )
+        token_user = ctypes.cast(buffer, ctypes.POINTER(TokenUser)).contents
+        if not advapi32.ConvertSidToStringSidW(
+            token_user.user.sid,
+            ctypes.byref(sid_string),
+        ):
+            raise SchedulerError(
+                "Could not format the current Windows user SID "
+                f"(error {ctypes.get_last_error()})."
+            )
+        return sid_string.value
+    finally:
+        if sid_string:
+            kernel32.LocalFree(sid_string)
+        kernel32.CloseHandle(token)
+
+
+class _SecureTaskXml:
+    def __init__(self, xml_text: str) -> None:
+        self.xml_text = xml_text
+        self.path: Path | None = None
+
+    def __enter__(self) -> Path:
+        temporary = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix="distillation-kol-task-",
+            suffix=".xml",
+            delete=False,
+        )
+        self.path = Path(temporary.name)
+        try:
+            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+            with temporary:
+                temporary.write(self.xml_text)
+        except BaseException:
+            temporary.close()
+            self.path.unlink(missing_ok=True)
+            raise
+        return self.path
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        if self.path is not None:
+            self.path.unlink(missing_ok=True)
+        return False
+
+
+def _secure_task_xml(xml_text: str) -> _SecureTaskXml:
+    return _SecureTaskXml(xml_text)
+
+
+def _invoke(
+    runner: Runner,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> Any:
+    kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "check": False,
+    }
+    if env is not None:
+        kwargs["env"] = env
+    try:
+        return runner(args, **kwargs)
+    except OSError as exc:
+        raise SchedulerError(
+            f"Task Scheduler command could not be started: {exc}"
+        ) from exc
+
+
+def _parse_status(raw_output: object) -> ScheduledTaskStatus:
+    output = _safe_command_output(raw_output).lstrip("\ufeff").strip()
+    try:
+        payload = json.loads(output)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise SchedulerError("Task Scheduler returned invalid status JSON.") from exc
+    if not isinstance(payload, dict) or type(payload.get("Installed")) is not bool:
+        raise SchedulerError("Task Scheduler returned invalid status data.")
+    if not payload["Installed"]:
+        return ScheduledTaskStatus(installed=False)
+
+    enabled = payload.get("Enabled")
+    state = payload.get("State")
+    last_result = payload.get("LastResult")
+    if type(enabled) is not bool:
+        raise SchedulerError("Task Scheduler returned invalid status data.")
+    if state is not None and not isinstance(state, str):
+        raise SchedulerError("Task Scheduler returned invalid status data.")
+    if last_result is not None and type(last_result) is not int:
+        raise SchedulerError("Task Scheduler returned invalid status data.")
+
+    return ScheduledTaskStatus(
+        installed=True,
+        enabled=enabled,
+        state=state,
+        next_run_time=_status_datetime(payload.get("NextRunTime")),
+        last_run_time=_status_datetime(payload.get("LastRunTime")),
+        last_result=last_result,
+    )
+
+
+def _status_datetime(value: object) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise SchedulerError("Task Scheduler returned invalid status data.")
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise SchedulerError("Task Scheduler returned invalid status data.") from exc
+
+
+def _safe_command_output(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode(errors="replace")
+    else:
+        text = str(value)
+    safe = "".join(
+        character
+        if character.isprintable() or character in {"\r", "\n", "\t", "\ufeff"}
+        else "?"
+        for character in text
+    )
+    return safe[:_MAX_COMMAND_OUTPUT].strip()
+
+
+def _windows_tool(name: str) -> str:
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    return ntpath.join(system_root, "System32", name)
+
+
+def _windows_powershell() -> str:
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    return ntpath.join(
+        system_root,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+
+
+_STATUS_POWERSHELL = r"""
+$ErrorActionPreference = "Stop"
+$service = New-Object -ComObject "Schedule.Service"
+$service.Connect()
+$taskPath = $env:DKOL_SCHEDULER_TASK_NAME
+$separator = $taskPath.LastIndexOf("\")
+if ($separator -lt 0) {
+    $folderPath = "\"
+    $taskName = $taskPath
+} else {
+    $folderPath = $taskPath.Substring(0, $separator)
+    if ([string]::IsNullOrEmpty($folderPath)) { $folderPath = "\" }
+    $taskName = $taskPath.Substring($separator + 1)
+}
+try {
+    $folder = $service.GetFolder($folderPath)
+    $task = $folder.GetTask($taskName)
+} catch {
+    if ($_.Exception.HResult -in @(-2147024894, -2147024893)) {
+        [pscustomobject]@{ Installed = $false } | ConvertTo-Json -Compress
+        exit 0
+    }
+    throw
+}
+function Convert-TaskDate($value) {
+    if ($null -eq $value -or $value.Year -le 1) { return $null }
+    return $value.ToString("o")
+}
+$states = @("Unknown", "Disabled", "Queued", "Ready", "Running")
+$stateNumber = [int]$task.State
+$stateName = if ($stateNumber -ge 0 -and $stateNumber -lt $states.Count) {
+    $states[$stateNumber]
+} else {
+    "Unknown"
+}
+[pscustomobject]@{
+    Installed = $true
+    Enabled = [bool]$task.Enabled
+    State = $stateName
+    NextRunTime = Convert-TaskDate $task.NextRunTime
+    LastRunTime = Convert-TaskDate $task.LastRunTime
+    LastResult = [int]$task.LastTaskResult
+} | ConvertTo-Json -Compress
+""".strip()

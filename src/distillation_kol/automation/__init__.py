@@ -69,6 +69,15 @@ from .downloader import (  # noqa: E402
     download_video,
 )
 from .youtube_daily import RunResult, run_youtube_daily  # noqa: E402
+from .scheduler import (  # noqa: E402
+    ScheduledTaskStatus,
+    SchedulerError,
+    UnsupportedPlatformError,
+    generate_scheduled_task_xml,
+    get_scheduled_task_status,
+    install_scheduled_task,
+    uninstall_scheduled_task,
+)
 
 __all__ = [
     "AutomationState",
@@ -89,10 +98,17 @@ __all__ = [
     "RunRecord",
     "RunRecordAlreadyExistsError",
     "RunResult",
+    "ScheduledTaskStatus",
+    "SchedulerError",
     "StateRevisionConflictError",
     "StateStore",
+    "UnsupportedPlatformError",
     "VideoRecord",
     "VideoStatus",
     "download_video",
+    "generate_scheduled_task_xml",
+    "get_scheduled_task_status",
+    "install_scheduled_task",
     "run_youtube_daily",
+    "uninstall_scheduled_task",
 ]
