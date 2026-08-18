@@ -14,13 +14,18 @@
 步骤：
 
 1. 新增 `[automation]` 可选依赖 `playwright>=1.50`。
-2. 新增播放列表 URL、自动化状态目录、Edge 扩展 ID、重试时间窗和单次补跑上限配置。
-3. 增加自动化包公共类型和状态常量。
-4. 安装 Playwright Python 包；使用系统 Edge，不下载 Chromium。
+2. 通过 `load_automation_settings()` 延迟读取并校验播放列表 URL、自动化状态目录、Edge
+   扩展 ID、重试时间窗和单次补跑上限；配置模块导入时不得解析自动化整数或时间。
+3. 所有路径展开 `~` 并规范为绝对路径：根目录覆盖相对项目根解析，其余自动化路径相对已解析的
+   自动化根目录解析，不能依赖 Task Scheduler 的工作目录。
+4. 增加自动化包公共类型和状态常量；后续自动化组件只消费 `AutomationSettings`，不直接读取
+   自动化环境变量或模块级配置值。
+5. 安装 Playwright Python 包；使用系统 Edge，不下载 Chromium。
 
 验证：
 
 ```powershell
+python -m pytest tests/test_automation_config.py -q
 python -c "import playwright; print('ok')"
 python -m ruff check src tests
 ```

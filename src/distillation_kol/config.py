@@ -6,10 +6,14 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import time
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 
@@ -30,68 +34,263 @@ IMPORT_DIR = Path(os.getenv("DKOL_IMPORT_DIR", Path.home() / "Downloads" / "rhin
 IMPORT_SETTINGS_FILE = DATA_DIR / "import_center.json"
 IMPORT_JOB_DIR = Path(os.getenv("DKOL_IMPORT_JOB_DIR", DATA_DIR / "import_jobs"))
 
-# Daily YouTube automation. All browser data stays in a dedicated Edge profile.
-AUTOMATION_PLAYLIST_URL = os.getenv(
-    "DKOL_AUTOMATION_PLAYLIST_URL",
-    "https://www.youtube.com/playlist?list=PLWlvs-IMtETjc_nxOd602B-k7kxfIDz-M",
+# Daily YouTube automation. Parsing stays lazy so unrelated config imports remain safe.
+DEFAULT_AUTOMATION_PLAYLIST_URL = (
+    "https://www.youtube.com/playlist?list=PLWlvs-IMtETjc_nxOd602B-k7kxfIDz-M"
 )
-AUTOMATION_ROOT = Path(os.getenv("DKOL_AUTOMATION_ROOT", DATA_DIR / "automation"))
-AUTOMATION_STATE_PATH = Path(
-    os.getenv(
-        "DKOL_AUTOMATION_STATE_PATH",
-        AUTOMATION_ROOT / "youtube_playlist_state.json",
+DEFAULT_AUTOMATION_EDGE_EXTENSION_ID = "kdchaffofkjcknmfgaimnahkifbcipdf"
+DEFAULT_AUTOMATION_KOL_ID = "yt_blogger"
+DEFAULT_AUTOMATION_SCHEDULER_TASK_NAME = "DistillationKOL-YouTubeDaily"
+DEFAULT_AUTOMATION_DAILY_START = "10:00"
+DEFAULT_AUTOMATION_DAILY_END = "14:00"
+
+_EXTENSION_ID_PATTERN = re.compile(r"[a-p]{32}")
+_HHMM_PATTERN = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+
+
+class AutomationConfigError(ValueError):
+    """An invalid setting prevents the daily automation from starting."""
+
+    def __init__(self, setting: str, value: str, reason: str) -> None:
+        self.setting = setting
+        self.value = value
+        super().__init__(f"Invalid automation setting {setting}={value!r}: {reason}")
+
+
+@dataclass(frozen=True, slots=True)
+class AutomationSettings:
+    playlist_url: str
+    root: Path
+    state_path: Path
+    runs_dir: Path
+    logs_dir: Path
+    diagnostics_dir: Path
+    edge_profile_dir: Path
+    edge_extension_id: str
+    kol_id: str
+    playlist_scan_limit: int
+    max_videos_per_run: int
+    scheduler_task_name: str
+    daily_start: time
+    daily_end: time
+    repeat_minutes: int
+    page_wait_seconds: int
+    selector_wait_seconds: int
+    download_timeout_seconds: int
+    download_stable_seconds: int
+
+
+def _positive_int(env: Mapping[str, str], setting: str, default: int) -> int:
+    raw_value = env.get(setting, str(default))
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise AutomationConfigError(setting, raw_value, "must be a positive integer") from exc
+    if value <= 0:
+        raise AutomationConfigError(setting, raw_value, "must be a positive integer")
+    return value
+
+
+def _hhmm(env: Mapping[str, str], setting: str, default: str) -> time:
+    raw_value = env.get(setting, default)
+    if _HHMM_PATTERN.fullmatch(raw_value) is None:
+        raise AutomationConfigError(setting, raw_value, "must use strict 24-hour HH:MM format")
+    hour, minute = (int(part) for part in raw_value.split(":"))
+    return time(hour, minute)
+
+
+def _nonempty_string(env: Mapping[str, str], setting: str, default: str) -> str:
+    raw_value = env.get(setting, default)
+    value = raw_value.strip()
+    if not value:
+        raise AutomationConfigError(setting, raw_value, "must not be empty")
+    return value
+
+
+def _resolved_path(
+    env: Mapping[str, str],
+    setting: str,
+    default: str | Path,
+    *,
+    base: Path,
+) -> Path:
+    raw_value = env.get(setting, str(default))
+    if not raw_value.strip():
+        raise AutomationConfigError(setting, raw_value, "must not be empty")
+    try:
+        path = Path(raw_value).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AutomationConfigError(setting, raw_value, "must be a valid path") from exc
+
+
+def _playlist_url(env: Mapping[str, str]) -> str:
+    setting = "DKOL_AUTOMATION_PLAYLIST_URL"
+    raw_value = env.get(setting, DEFAULT_AUTOMATION_PLAYLIST_URL)
+    value = raw_value.strip()
+    try:
+        parsed = urlparse(value)
+        hostname = (parsed.hostname or "").lower()
+        playlist_ids = parse_qs(parsed.query).get("list", [])
+    except ValueError as exc:
+        raise AutomationConfigError(
+            setting,
+            raw_value,
+            "must be an HTTPS YouTube playlist URL with a list parameter",
+        ) from exc
+    is_youtube = hostname == "youtube.com" or hostname.endswith(".youtube.com")
+    if (
+        parsed.scheme != "https"
+        or not is_youtube
+        or parsed.path.rstrip("/") != "/playlist"
+        or not any(playlist_id.strip() for playlist_id in playlist_ids)
+    ):
+        raise AutomationConfigError(
+            setting,
+            raw_value,
+            "must be an HTTPS YouTube playlist URL with a list parameter",
+        )
+    return value
+
+
+def _extension_id(env: Mapping[str, str]) -> str:
+    setting = "DKOL_AUTOMATION_EDGE_EXTENSION_ID"
+    raw_value = env.get(setting, DEFAULT_AUTOMATION_EDGE_EXTENSION_ID)
+    value = raw_value.strip()
+    if _EXTENSION_ID_PATTERN.fullmatch(value) is None:
+        raise AutomationConfigError(
+            setting,
+            raw_value,
+            "must be a 32-character lowercase Edge extension ID",
+        )
+    return value
+
+
+def load_automation_settings(
+    env: Mapping[str, str] | None = None,
+    *,
+    project_root: str | Path = ROOT,
+) -> AutomationSettings:
+    """Load and validate daily automation settings from an environment mapping."""
+    environment = os.environ if env is None else env
+    resolved_project_root = Path(project_root).expanduser().resolve()
+    data_dir = _resolved_path(
+        environment,
+        "DKOL_DATA_DIR",
+        "data",
+        base=resolved_project_root,
     )
-)
-AUTOMATION_RUNS_DIR = Path(
-    os.getenv("DKOL_AUTOMATION_RUNS_DIR", AUTOMATION_ROOT / "runs")
-)
-AUTOMATION_LOGS_DIR = Path(
-    os.getenv("DKOL_AUTOMATION_LOGS_DIR", AUTOMATION_ROOT / "logs")
-)
-AUTOMATION_DIAGNOSTICS_DIR = Path(
-    os.getenv(
-        "DKOL_AUTOMATION_DIAGNOSTICS_DIR",
-        AUTOMATION_ROOT / "diagnostics",
+    automation_root = _resolved_path(
+        environment,
+        "DKOL_AUTOMATION_ROOT",
+        data_dir / "automation",
+        base=resolved_project_root,
     )
-)
-AUTOMATION_EDGE_PROFILE_DIR = Path(
-    os.getenv(
-        "DKOL_AUTOMATION_EDGE_PROFILE_DIR",
-        AUTOMATION_ROOT / "edge-profile",
+    daily_start = _hhmm(
+        environment,
+        "DKOL_AUTOMATION_DAILY_START",
+        DEFAULT_AUTOMATION_DAILY_START,
     )
-)
-AUTOMATION_EDGE_EXTENSION_ID = os.getenv(
-    "DKOL_AUTOMATION_EDGE_EXTENSION_ID",
-    "kdchaffofkjcknmfgaimnahkifbcipdf",
-)
-AUTOMATION_KOL_ID = os.getenv("DKOL_AUTOMATION_KOL_ID", "yt_blogger")
-AUTOMATION_PLAYLIST_SCAN_LIMIT = int(
-    os.getenv("DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT", "10")
-)
-AUTOMATION_MAX_VIDEOS_PER_RUN = int(
-    os.getenv("DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN", "3")
-)
-AUTOMATION_SCHEDULER_TASK_NAME = os.getenv(
-    "DKOL_AUTOMATION_SCHEDULER_TASK_NAME",
-    "DistillationKOL-YouTubeDaily",
-)
-AUTOMATION_DAILY_START = os.getenv("DKOL_AUTOMATION_DAILY_START", "10:00")
-AUTOMATION_DAILY_END = os.getenv("DKOL_AUTOMATION_DAILY_END", "14:00")
-AUTOMATION_REPEAT_MINUTES = int(
-    os.getenv("DKOL_AUTOMATION_REPEAT_MINUTES", "30")
-)
-AUTOMATION_PAGE_WAIT_SECONDS = int(
-    os.getenv("DKOL_AUTOMATION_PAGE_WAIT_SECONDS", "60")
-)
-AUTOMATION_SELECTOR_WAIT_SECONDS = int(
-    os.getenv("DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS", "90")
-)
-AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS = int(
-    os.getenv("DKOL_AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS", str(30 * 60))
-)
-AUTOMATION_DOWNLOAD_STABLE_SECONDS = int(
-    os.getenv("DKOL_AUTOMATION_DOWNLOAD_STABLE_SECONDS", "10")
-)
+    daily_end_raw = environment.get(
+        "DKOL_AUTOMATION_DAILY_END",
+        DEFAULT_AUTOMATION_DAILY_END,
+    )
+    daily_end = _hhmm(
+        environment,
+        "DKOL_AUTOMATION_DAILY_END",
+        DEFAULT_AUTOMATION_DAILY_END,
+    )
+    if daily_end <= daily_start:
+        raise AutomationConfigError(
+            "DKOL_AUTOMATION_DAILY_END",
+            daily_end_raw,
+            "must be after DKOL_AUTOMATION_DAILY_START",
+        )
+
+    return AutomationSettings(
+        playlist_url=_playlist_url(environment),
+        root=automation_root,
+        state_path=_resolved_path(
+            environment,
+            "DKOL_AUTOMATION_STATE_PATH",
+            "youtube_playlist_state.json",
+            base=automation_root,
+        ),
+        runs_dir=_resolved_path(
+            environment,
+            "DKOL_AUTOMATION_RUNS_DIR",
+            "runs",
+            base=automation_root,
+        ),
+        logs_dir=_resolved_path(
+            environment,
+            "DKOL_AUTOMATION_LOGS_DIR",
+            "logs",
+            base=automation_root,
+        ),
+        diagnostics_dir=_resolved_path(
+            environment,
+            "DKOL_AUTOMATION_DIAGNOSTICS_DIR",
+            "diagnostics",
+            base=automation_root,
+        ),
+        edge_profile_dir=_resolved_path(
+            environment,
+            "DKOL_AUTOMATION_EDGE_PROFILE_DIR",
+            "edge-profile",
+            base=automation_root,
+        ),
+        edge_extension_id=_extension_id(environment),
+        kol_id=_nonempty_string(
+            environment,
+            "DKOL_AUTOMATION_KOL_ID",
+            DEFAULT_AUTOMATION_KOL_ID,
+        ),
+        playlist_scan_limit=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT",
+            10,
+        ),
+        max_videos_per_run=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_MAX_VIDEOS_PER_RUN",
+            3,
+        ),
+        scheduler_task_name=_nonempty_string(
+            environment,
+            "DKOL_AUTOMATION_SCHEDULER_TASK_NAME",
+            DEFAULT_AUTOMATION_SCHEDULER_TASK_NAME,
+        ),
+        daily_start=daily_start,
+        daily_end=daily_end,
+        repeat_minutes=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_REPEAT_MINUTES",
+            30,
+        ),
+        page_wait_seconds=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_PAGE_WAIT_SECONDS",
+            60,
+        ),
+        selector_wait_seconds=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS",
+            90,
+        ),
+        download_timeout_seconds=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS",
+            30 * 60,
+        ),
+        download_stable_seconds=_positive_int(
+            environment,
+            "DKOL_AUTOMATION_DOWNLOAD_STABLE_SECONDS",
+            10,
+        ),
+    )
 
 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
