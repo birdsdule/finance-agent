@@ -8,6 +8,7 @@ import pytest
 
 from distillation_kol import config
 from distillation_kol.automation import PlaylistVideo
+from distillation_kol.automation import downloader as downloader_module
 from distillation_kol.automation.downloader import (
     DEFAULT_MINIMUM_DOWNLOAD_BYTES,
     DownloaderConfigError,
@@ -239,14 +240,18 @@ def test_one_shot_download_reuses_existing_file_without_starting_browser(tmp_pat
 
 
 class FakeElement:
-    def __init__(self, on_click=None):
+    def __init__(self, on_click=None, *, attributes=None):
         self.clicked = False
         self._on_click = on_click
+        self._attributes = attributes or {}
 
     def click(self):
         self.clicked = True
         if self._on_click is not None:
             self._on_click()
+
+    def get_attribute(self, name):
+        return self._attributes.get(name)
 
 
 class SelectorPage:
@@ -284,15 +289,16 @@ def test_format_selection_falls_back_to_itag22():
     assert link is itag22
 
 
-def test_format_selection_missing_is_retryable_format_unavailable():
+def test_format_selection_missing_is_non_retryable_extension_incompatibility():
     page = SelectorPage({})
 
-    with pytest.raises(DownloaderRetryableError) as exc_info:
+    with pytest.raises(DownloaderConfigError) as exc_info:
         select_download_format(page, timeout_ms=7_000)
 
-    assert exc_info.value.code == "format_unavailable"
-    assert exc_info.value.retryable is True
+    assert exc_info.value.code == "extension_incompatible"
+    assert exc_info.value.retryable is False
     assert "itag 18" in str(exc_info.value)
+    assert "selectors" in str(exc_info.value)
 
 
 class FakeClock:
@@ -338,6 +344,7 @@ def test_polling_ignores_old_incomplete_small_and_accepts_stable_complete(tmp_pa
         poll_interval_seconds=1,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        expected_filenames=("new.mp4",),
     )
 
     assert result == completed
@@ -365,9 +372,44 @@ def test_polling_recognizes_an_existing_file_changed_after_click(tmp_path):
         poll_interval_seconds=1,
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        expected_filenames=("changed.mp4",),
     )
 
     assert result == candidate
+
+
+def test_polling_ignores_concurrent_unrelated_mp4_and_other_extensions(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    expected = tmp_path / "Expected safe title.mp4"
+    unrelated_mp4 = tmp_path / "other-video.mp4"
+    unrelated_webm = tmp_path / "Expected safe title.webm"
+
+    def mutate(sleep_count):
+        if sleep_count == 1:
+            unrelated_mp4.write_bytes(b"x" * 30)
+        elif sleep_count == 2:
+            unrelated_webm.write_bytes(b"x" * 30)
+        elif sleep_count == 3:
+            expected.write_bytes(b"x" * 30)
+
+    clock = FakeClock(mutate)
+
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=2,
+        timeout_seconds=10,
+        poll_interval_seconds=1,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+        expected_filenames=("../Expected: safe title.mp4",),
+    )
+
+    assert result == expected
+    assert unrelated_mp4.is_file()
+    assert unrelated_webm.is_file()
+    assert clock.value >= 5
 
 
 def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
@@ -385,6 +427,7 @@ def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
             poll_interval_seconds=1,
             monotonic=clock.monotonic,
             sleep=clock.sleep,
+            expected_filenames=("never.mp4",),
         )
 
     assert exc_info.value.code == "download_timeout"
@@ -526,17 +569,87 @@ def test_context_rejects_default_edge_profile(tmp_path):
     assert "Default" in str(exc_info.value)
 
 
+def test_context_classifies_download_directory_setup_permission_error(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    download_dir = tmp_path / "downloads"
+    edge = tmp_path / "msedge.exe"
+    edge.write_bytes(b"edge")
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    original_mkdir = Path.mkdir
+
+    def deny_download_directory(self, *args, **kwargs):
+        if self == download_dir:
+            raise PermissionError("access denied")
+        return original_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", deny_download_directory)
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        EdgeDownloader(
+            settings,
+            download_dir=download_dir,
+            edge_path=edge,
+            extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        ).__enter__()
+
+    assert exc_info.value.code == "automation_directory_unavailable"
+    assert exc_info.value.retryable is False
+
+
+def test_context_rejects_existing_unwritable_download_directory(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    download_dir = tmp_path / "downloads"
+    download_dir.mkdir()
+    edge = tmp_path / "msedge.exe"
+    edge.write_bytes(b"edge")
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    original_open = Path.open
+
+    def deny_write_probe(self, *args, **kwargs):
+        if self.parent == download_dir and self.name.startswith(".dkol-write-probe-"):
+            raise PermissionError("directory is read-only")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_write_probe)
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        EdgeDownloader(
+            settings,
+            download_dir=download_dir,
+            edge_path=edge,
+            extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        ).__enter__()
+
+    assert exc_info.value.code == "download_directory_unwritable"
+    assert exc_info.value.retryable is False
+
+
 class DownloadPage:
-    def __init__(self, download_dir, *, available=("#ytdl_link_18",)):
+    def __init__(
+        self,
+        download_dir,
+        *,
+        available=("#ytdl_link_18",),
+        anchor_download=None,
+        downloaded_filename="extension-output.mp4",
+        emit_download_event=True,
+    ):
         self.download_dir = download_dir
         self.available = set(available)
+        self.downloaded_filename = downloaded_filename
+        self.emit_download_event = emit_download_event
         self.goto_call = None
         self.wait_calls = []
         self.handlers = {}
         self.closed = False
         self.button = FakeElement()
         self.links = {
-            selector: FakeElement(lambda selector=selector: self._download(selector))
+            selector: FakeElement(
+                lambda selector=selector: self._download(selector),
+                attributes={"download": anchor_download},
+            )
             for selector in self.available
         }
         self.clicked_format = None
@@ -574,11 +687,11 @@ class DownloadPage:
     def _download(self, selector):
         self.clicked_format = selector
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        downloaded = self.download_dir / "extension-output.mp4"
+        downloaded = self.download_dir / self.downloaded_filename
         downloaded.write_bytes(b"x" * 30)
         handler = self.handlers.get("download")
-        if handler is not None:
-            handler(SimpleNamespace(suggested_filename="extension-output.mp4"))
+        if handler is not None and self.emit_download_event:
+            handler(SimpleNamespace(suggested_filename=self.downloaded_filename))
 
 
 def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(tmp_path):
@@ -624,6 +737,72 @@ def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(t
     assert page.closed is True
 
 
+def test_downloader_trusts_anchor_download_filename_without_download_event(tmp_path):
+    settings = _settings(tmp_path)
+    download_dir = tmp_path / "downloads"
+    page = DownloadPage(
+        download_dir,
+        anchor_download="../anchor: output.mp4",
+        downloaded_filename="anchor output.mp4",
+        emit_download_event=False,
+    )
+    context = FakeContext(page)
+    manager = FakePlaywrightManager()
+    edge = tmp_path / "msedge.exe"
+    edge.write_bytes(b"edge")
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    clock = FakeClock()
+
+    with EdgeDownloader(
+        settings,
+        download_dir=download_dir,
+        minimum_file_size=10,
+        edge_path=edge,
+        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    ) as downloader:
+        result = downloader.download(_video())
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+    assert not (download_dir / "anchor output.mp4").exists()
+
+
+def test_downloader_accepts_narrow_sanitized_title_candidate(tmp_path):
+    settings = _settings(tmp_path)
+    download_dir = tmp_path / "downloads"
+    page = DownloadPage(
+        download_dir,
+        downloaded_filename="Daily market update.mp4",
+        emit_download_event=False,
+    )
+    context = FakeContext(page)
+    manager = FakePlaywrightManager()
+    edge = tmp_path / "msedge.exe"
+    edge.write_bytes(b"edge")
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    clock = FakeClock()
+
+    with EdgeDownloader(
+        settings,
+        download_dir=download_dir,
+        minimum_file_size=10,
+        edge_path=edge,
+        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    ) as downloader:
+        result = downloader.download(_video())
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+
+
 def test_downloader_format_failure_writes_diagnostics(tmp_path):
     settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
@@ -645,12 +824,76 @@ def test_downloader_format_failure_writes_diagnostics(tmp_path):
         context_factory=lambda **kwargs: context,
         edge_version_reader=lambda _: "Microsoft Edge 140.0",
     ) as downloader:
-        with pytest.raises(DownloaderRetryableError) as exc_info:
+        with pytest.raises(DownloaderConfigError) as exc_info:
             downloader.download(_video())
 
-    assert exc_info.value.code == "format_unavailable"
+    assert exc_info.value.code == "extension_incompatible"
+    assert exc_info.value.retryable is False
     diagnostics = list(settings.diagnostics_dir.glob(f"*_{VIDEO_ID}_download.*"))
     assert {path.suffix for path in diagnostics} == {".png", ".txt"}
+
+
+def test_finalize_rejects_non_mp4_without_renaming_it(tmp_path):
+    source = tmp_path / "extension-output.webm"
+    source.write_bytes(b"x" * 30)
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        downloader_module._atomic_finalize_download(
+            source,
+            tmp_path,
+            _video(),
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "download_incomplete"
+    assert source.is_file()
+    assert not (tmp_path / f"{VIDEO_ID}_Daily market update.mp4").exists()
+
+
+def test_finalize_permission_error_is_non_retryable_filesystem_error(tmp_path, monkeypatch):
+    source = tmp_path / "extension-output.mp4"
+    source.write_bytes(b"x" * 30)
+
+    def deny_replace(source_path, target_path):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(downloader_module.os, "replace", deny_replace)
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module._atomic_finalize_download(
+            source,
+            tmp_path,
+            _video(),
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "download_directory_unwritable"
+    assert exc_info.value.retryable is False
+    assert source.is_file()
+
+
+def test_persistent_finalize_collision_is_non_retryable_filesystem_error(
+    tmp_path,
+    monkeypatch,
+):
+    source = tmp_path / "extension-output.mp4"
+    source.write_bytes(b"x" * 30)
+    base = tmp_path / f"{VIDEO_ID}_Daily market update.mp4"
+    base.write_bytes(b"")
+    base.with_name(f"{base.stem} (2).mp4").write_bytes(b"")
+    monkeypatch.setattr(downloader_module, "_MAX_FINALIZE_COLLISIONS", 2)
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module._atomic_finalize_download(
+            source,
+            tmp_path,
+            _video(),
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "download_destination_collision"
+    assert exc_info.value.retryable is False
+    assert source.is_file()
 
 
 def test_default_minimum_download_size_is_one_megabyte():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -15,6 +16,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from uuid import uuid4
 
 from .. import config
 from . import PlaylistVideo
@@ -25,6 +27,7 @@ ITAG_22_SELECTOR = "#ytdl_link_22"
 DEFAULT_MINIMUM_DOWNLOAD_BYTES = 1024 * 1024
 DEFAULT_DIAGNOSTIC_TEXT_CHARS = 16_384
 DOWNLOAD_POLL_INTERVAL_SECONDS = 1.0
+_MAX_FINALIZE_COLLISIONS = 10_000
 
 _EDGE_RELATIVE_PATH = Path("Microsoft") / "Edge" / "Application" / "msedge.exe"
 _EXTENSION_VERSION_PATTERN = re.compile(
@@ -309,32 +312,33 @@ def poll_for_completed_download(
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     preferred_names: Callable[[], Iterable[str]] | None = None,
+    expected_filenames: Iterable[str] = (),
 ) -> Path:
-    """Wait for a newly created or changed download to become safely complete."""
+    """Wait for an expected newly created or changed MP4 to become safely complete."""
     if minimum_file_size < 0:
         raise ValueError("minimum file size must not be negative")
     if stable_seconds <= 0 or timeout_seconds <= 0 or poll_interval_seconds <= 0:
         raise ValueError("download polling durations must be positive")
 
     directory = Path(download_dir)
+    expected = _normalized_mp4_names(expected_filenames)
     deadline = monotonic() + timeout_seconds
     stable: dict[Path, tuple[int, float]] = {}
     while True:
         now = monotonic()
         current = snapshot_download_directory(directory)
+        trusted = set(expected)
+        if preferred_names is not None:
+            trusted.update(_normalized_mp4_names(preferred_names()))
         changed = [
             (path, stamp)
             for path, stamp in current.items()
             if _is_download_candidate(path)
+            and _normalize_mp4_filename(path.name) in trusted
             and (path not in before or before[path] != stamp)
         ]
-        preferred = {
-            name.casefold()
-            for name in (preferred_names() if preferred_names is not None else ())
-        }
         changed.sort(
             key=lambda item: (
-                item[0].name.casefold() not in preferred,
                 -item[1].modified_ns,
                 item[0].name.casefold(),
             )
@@ -362,8 +366,9 @@ def poll_for_completed_download(
     raise DownloaderRetryableError(
         "download_timeout",
         "The video download did not become complete before the configured timeout. "
-        "Only files created or changed after the format click are accepted; incomplete "
-        "(.crdownload), unstable, or undersized files were left for diagnostics.",
+        "Only expected MP4 filenames created or changed after the format click are "
+        "accepted; unrelated, incomplete (.crdownload), unstable, or undersized files "
+        "were left for diagnostics.",
     )
 
 
@@ -380,10 +385,12 @@ def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
         link = _query_selector(page, selector)
         if link is not None:
             return selector, link
-    raise DownloaderRetryableError(
-        "format_unavailable",
+    raise DownloaderConfigError(
+        "extension_incompatible",
         "The Video downloader extension did not offer progressive MP4/AAC itag 18 "
-        "or fallback itag 22. Verify the extension still supports these YouTube formats.",
+        "at #ytdl_link_18 or fallback itag 22 at #ytdl_link_22. The extension selectors "
+        "or formats have changed; install a compatible extension version or update the "
+        "automation selectors before retrying.",
     )
 
 
@@ -515,6 +522,7 @@ class EdgeDownloader:
                 "Cannot create the isolated Edge profile, download, or diagnostics "
                 f"directory: {exc}",
             ) from exc
+        _ensure_directory_writable(self.download_dir)
         with suppress(Exception):
             self.edge_version = self._edge_version_reader(self.edge_path)
 
@@ -644,6 +652,10 @@ class EdgeDownloader:
             page,
             timeout_ms=self.settings.selector_wait_seconds * 1000,
         )
+        expected_filenames = [f"{sanitize_windows_title(video.title)}.mp4"]
+        anchor_filename = _download_attribute_filename(link)
+        if anchor_filename is not None:
+            expected_filenames.append(anchor_filename)
         before = snapshot_download_directory(self.download_dir)
         observed_downloads: list[Any] = []
 
@@ -671,6 +683,7 @@ class EdgeDownloader:
                 monotonic=self._monotonic,
                 sleep=self._sleep,
                 preferred_names=lambda: _suggested_download_names(observed_downloads),
+                expected_filenames=expected_filenames,
             )
         finally:
             if event_attached:
@@ -927,7 +940,7 @@ def _extension_script_exists(extension_dir: Path, relative_script: str) -> bool:
 def _is_download_candidate(path: Path) -> bool:
     return (
         not path.name.startswith(".")
-        and path.suffix.casefold() not in {".crdownload", ".part", ".tmp"}
+        and path.suffix.casefold() == ".mp4"
     )
 
 
@@ -946,6 +959,17 @@ def _query_selector(page: Any, selector: str) -> Any | None:
             locator = locator_factory(selector)
             if locator.count() > 0:
                 return locator.first
+    return None
+
+
+def _download_attribute_filename(link: Any) -> str | None:
+    get_attribute = getattr(link, "get_attribute", None)
+    if not callable(get_attribute):
+        return None
+    with suppress(Exception):
+        value = get_attribute("download")
+        if isinstance(value, str) and value.strip():
+            return value
     return None
 
 
@@ -1027,6 +1051,39 @@ def _suggested_download_names(downloads: Iterable[Any]) -> list[str]:
     return names
 
 
+def _normalized_mp4_names(names: Iterable[str]) -> set[str]:
+    return {
+        normalized
+        for name in names
+        if (normalized := _normalize_mp4_filename(name)) is not None
+    }
+
+
+def _normalize_mp4_filename(value: str) -> str | None:
+    raw = str(value).strip().strip('"')
+    filename = re.split(r"[\\/]", raw)[-1].strip()
+    if not filename or Path(filename).suffix.casefold() != ".mp4":
+        return None
+    stem = filename[: -len(Path(filename).suffix)]
+    return f"{sanitize_windows_title(stem)}.mp4".casefold()
+
+
+def _ensure_directory_writable(directory: Path) -> None:
+    probe = directory / f".dkol-write-probe-{uuid4().hex}.tmp"
+    try:
+        with probe.open("xb"):
+            pass
+        probe.unlink()
+    except OSError as exc:
+        with suppress(OSError):
+            probe.unlink()
+        raise DownloaderConfigError(
+            "download_directory_unwritable",
+            "The configured download directory is not writable. Grant the automation "
+            f"account create, rename, and delete permission for {directory}: {exc}",
+        ) from exc
+
+
 def _atomic_finalize_download(
     source: Path,
     download_dir: Path,
@@ -1034,16 +1091,32 @@ def _atomic_finalize_download(
     *,
     minimum_file_size: int,
 ) -> Path:
+    if source.suffix.casefold() != ".mp4":
+        raise DownloaderRetryableError(
+            "download_incomplete",
+            f"The downloaded file for {video.video_id} is not an MP4 and was not renamed.",
+        )
     try:
+        source_stat = source.stat()
+        if not stat.S_ISREG(source_stat.st_mode):
+            raise DownloaderRetryableError(
+                "download_incomplete",
+                f"The downloaded file for {video.video_id} is not a complete MP4.",
+            )
         if (
-            not source.is_file()
-            or source.stat().st_size <= minimum_file_size
+            source_stat.st_size <= minimum_file_size
             or _has_incomplete_companion(source)
         ):
             raise DownloaderRetryableError(
                 "download_incomplete",
                 f"The downloaded file for {video.video_id} is not a complete MP4.",
             )
+    except PermissionError as exc:
+        raise DownloaderConfigError(
+            "download_directory_unwritable",
+            "The completed MP4 cannot be accessed for finalization. Grant the automation "
+            f"account read, rename, and delete permission in {download_dir}: {exc}",
+        ) from exc
     except OSError as exc:
         raise DownloaderRetryableError(
             "download_incomplete",
@@ -1063,7 +1136,7 @@ def _atomic_finalize_download(
     if existing is not None and existing != source:
         return existing
 
-    for collision in range(0, 10_000):
+    for collision in range(_MAX_FINALIZE_COLLISIONS):
         target = (
             base
             if collision == 0
@@ -1074,9 +1147,24 @@ def _atomic_finalize_download(
                 pass
         except FileExistsError:
             continue
+        except OSError as exc:
+            raise DownloaderConfigError(
+                "download_directory_unwritable",
+                "The completed MP4 cannot reserve a destination filename. Grant the "
+                f"automation account write permission in {download_dir}: {exc}",
+            ) from exc
         try:
             os.replace(source, target)
             return target
+        except PermissionError as exc:
+            with suppress(OSError):
+                if target.exists() and target.stat().st_size == 0:
+                    target.unlink()
+            raise DownloaderConfigError(
+                "download_directory_unwritable",
+                "The completed MP4 could not be atomically renamed. Grant the automation "
+                f"account rename and delete permission in {download_dir}: {exc}",
+            ) from exc
         except OSError as exc:
             with suppress(OSError):
                 if target.exists() and target.stat().st_size == 0:
@@ -1086,9 +1174,11 @@ def _atomic_finalize_download(
                 "The completed video could not be atomically renamed inside the import "
                 f"directory {download_dir}: {exc}",
             ) from exc
-    raise DownloaderRetryableError(
-        "download_finalize_failed",
-        f"Too many filename collisions while finalizing video {video.video_id}.",
+    raise DownloaderConfigError(
+        "download_destination_collision",
+        "No destination filename is available for the completed MP4 after "
+        f"{_MAX_FINALIZE_COLLISIONS} collisions. Remove stale files for "
+        f"{video.video_id} from {download_dir} before retrying.",
     )
 
 
