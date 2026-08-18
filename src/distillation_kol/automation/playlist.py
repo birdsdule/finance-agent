@@ -214,8 +214,14 @@ def _record_is_selectable(
 ) -> bool:
     if record is None:
         return True
+    if record.download_status == VideoStatus.DOWNLOADING:
+        updated_at = _parse_timestamp(record.updated_at or "")
+        if updated_at is None:
+            updated_at = _parse_timestamp(record.first_seen_at)
+        return updated_at is not None and now - updated_at >= recovery_after
+    if record.final_status == VideoStatus.IMPORT_RUNNING:
+        return False
     if record.final_status in {
-        VideoStatus.IMPORT_RUNNING,
         VideoStatus.COMPLETED,
         VideoStatus.COMPLETED_WITH_ERRORS,
     }:
@@ -226,11 +232,6 @@ def _record_is_selectable(
         or record.final_status in failed_statuses
     ):
         return record.retryable
-    if record.download_status == VideoStatus.DOWNLOADING:
-        updated_at = _parse_timestamp(record.updated_at or "")
-        if updated_at is None:
-            updated_at = _parse_timestamp(record.first_seen_at)
-        return updated_at is not None and now - updated_at >= recovery_after
     if record.download_status == VideoStatus.DOWNLOADED:
         return bool(record.download_path and Path(record.download_path).is_file())
     return True

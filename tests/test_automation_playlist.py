@@ -320,6 +320,51 @@ def test_active_downloading_is_excluded_but_stale_download_is_recovered(tmp_path
     assert [video.video_id for video in selected] == ["BBBBBBBBBBB"]
 
 
+def test_active_download_retry_ignores_stale_failure_metadata_until_lease_expires(
+    tmp_path,
+):
+    entries = [
+        _video("AAAAAAAAAAA", 0),
+        _video("BBBBBBBBBBB", 1),
+    ]
+    state = AutomationState(
+        playlist_url="https://www.youtube.com/playlist?list=PL123",
+        last_known_video_id="BBBBBBBBBBB",
+        videos={
+            "AAAAAAAAAAA": _record(
+                "AAAAAAAAAAA",
+                download_status=VideoStatus.DOWNLOADING,
+                final_status=VideoStatus.FAILED,
+                retryable=True,
+                updated_at="2026-08-18T09:45:00Z",
+            ),
+            "BBBBBBBBBBB": _record(
+                "BBBBBBBBBBB",
+                download_status=VideoStatus.DOWNLOADING,
+                final_status=VideoStatus.FAILED,
+                retryable=False,
+                updated_at="2026-08-18T09:29:59Z",
+            ),
+        },
+    )
+    settings = config.load_automation_settings(
+        {
+            "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
+            "DKOL_AUTOMATION_DOWNLOAD_TIMEOUT_SECONDS": "1800",
+        },
+        project_root=tmp_path,
+    )
+
+    selected = select_playlist_videos(
+        entries,
+        state,
+        settings,
+        now=datetime(2026, 8, 18, 10, 0, tzinfo=timezone.utc),
+    )
+
+    assert [video.video_id for video in selected] == ["BBBBBBBBBBB"]
+
+
 def test_active_import_is_excluded_even_when_its_timestamp_is_old(tmp_path):
     entry = _video("AAAAAAAAAAA", 0)
     state = AutomationState(
@@ -328,9 +373,10 @@ def test_active_import_is_excluded_even_when_its_timestamp_is_old(tmp_path):
         videos={
             entry.video_id: _record(
                 entry.video_id,
-                download_status=VideoStatus.DOWNLOADED,
+                download_status=VideoStatus.FAILED,
                 download_path=str(tmp_path / "existing.mp4"),
                 final_status=VideoStatus.IMPORT_RUNNING,
+                retryable=True,
                 updated_at="2026-08-17T00:00:00Z",
             )
         },
