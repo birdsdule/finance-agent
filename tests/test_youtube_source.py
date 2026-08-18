@@ -1,6 +1,8 @@
 import os
 import time
 
+import pytest
+
 from distillation_kol import config
 from distillation_kol.config import KOLConfig
 from distillation_kol.ingest.youtube_source import YouTubeSource, _date_from_name
@@ -114,16 +116,29 @@ def test_import_files_by_path(monkeypatch, tmp_path):
     assert items[0].published_at.date().isoformat() == "2026-07-28"
 
 
-def test_import_files_skips_known_and_missing(monkeypatch, tmp_path):
+def test_import_files_skips_known(monkeypatch, tmp_path):
     src, _folder = _src(monkeypatch, tmp_path)
     f = tmp_path / "ep.txt"
     f.write_text("hi", encoding="utf-8")
-    # already-known url -> skipped; missing path -> skipped; no crash
-    items = list(src.import_files(
-        [str(f), str(tmp_path / "does_not_exist.m4a")],
-        {"manual://yt_blogger/ep.txt"},
-    ))
+    items = list(src.import_files([str(f)], {"manual://yt_blogger/ep.txt"}))
     assert items == []
+
+
+def test_import_files_surfaces_processing_errors(monkeypatch, tmp_path):
+    src, _folder = _src(monkeypatch, tmp_path)
+    missing = tmp_path / "does_not_exist.m4a"
+    with pytest.raises(FileNotFoundError, match="does_not_exist.m4a"):
+        list(src.import_files([str(missing)], set()))
+
+    audio = tmp_path / "broken.m4a"
+    audio.write_bytes(b"fake audio")
+    monkeypatch.setattr(config, "TRANSCRIBE_BACKEND", "azure")
+    monkeypatch.setattr(
+        "distillation_kol.transcribe.transcribe",
+        lambda path: (_ for _ in ()).throw(RuntimeError("Whisper unavailable")),
+    )
+    with pytest.raises(RuntimeError, match="Whisper unavailable"):
+        list(src.import_files([str(audio)], set()))
 
 
 def test_import_dir_batches_folder(monkeypatch, tmp_path):

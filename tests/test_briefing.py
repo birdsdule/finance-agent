@@ -71,6 +71,17 @@ def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
     assert "第 2 次" in forced.text
 
 
+def test_load_cached_briefing_never_calls_llm(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    day = date(2026, 8, 3)
+
+    assert briefing.load_cached_briefing("yt_blogger", day) is None
+    path = config.BRIEF_CACHE_DIR / "yt_blogger_2026-08-03.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("  cached text\n", encoding="utf-8")
+    assert briefing.load_cached_briefing("yt_blogger", day) == "cached text"
+
+
 def test_build_briefing_specific_day_empty(tmp_path, monkeypatch):
     db = tmp_path / "t.db"
     _seed(db)

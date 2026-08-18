@@ -8,6 +8,7 @@ from distillation_kol.ingest.x_source import XSource, _parse_date
 def _src(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "MANUAL_DIR", tmp_path)
     monkeypatch.setattr(config, "X_NITTER_BASE", "")
+    monkeypatch.setattr(config, "TWITTERAPI_KEY", "")
     cfg = KOLConfig(kol_id="x_blogger", name="X Guy", source="x", handle="xguy")
     folder = tmp_path / "x_blogger"
     folder.mkdir(parents=True)

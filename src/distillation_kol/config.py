@@ -24,6 +24,10 @@ CONSULT_DIR = Path(os.getenv("DKOL_CONSULT_DIR", ROOT / "consults"))
 # Persistent daily-briefing cache (gitignored via data/). Generated once per (kol, day)
 # then read back — repeated dashboard views / `dkol brief` runs won't re-hit the LLM.
 BRIEF_CACHE_DIR = Path(os.getenv("DKOL_BRIEF_CACHE_DIR", DATA_DIR / "briefings"))
+# Dashboard import center: scan a local drop folder and persist background job state.
+IMPORT_DIR = Path(os.getenv("DKOL_IMPORT_DIR", Path.home() / "Downloads" / "rhino"))
+IMPORT_SETTINGS_FILE = DATA_DIR / "import_center.json"
+IMPORT_JOB_DIR = Path(os.getenv("DKOL_IMPORT_JOB_DIR", DATA_DIR / "import_jobs"))
 
 # --- LLM provider (distillation + agents) ---
 # "maestro"/"openai": OpenAI-compatible endpoint (e.g. local Agent Maestro serving

@@ -30,6 +30,7 @@ WATCH = "https://www.youtube.com/watch?v="
 # transcript/subtitle files are used as-is.
 _AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".webm", ".wav", ".aac", ".flac", ".ogg", ".mp4"}
 _TRANSCRIPT_EXTS = {".txt", ".vtt", ".srt"}
+IMPORT_EXTS = frozenset(_AUDIO_EXTS | _TRANSCRIPT_EXTS)
 
 _DATE_RE = re.compile(r"(\d{4})[-_.]?(\d{2})[-_.]?(\d{2})")
 
@@ -102,14 +103,13 @@ class YouTubeSource:
         """Yield a RawItem per importable audio/transcript file, one at a time, so the
         caller can persist each before the next is transcribed (crash-safe batches).
         Used by `ingest --file`/`--dir`."""
-        media = [Path(p) for p in paths if Path(p).suffix.lower() in _AUDIO_EXTS | _TRANSCRIPT_EXTS]
+        media = [Path(p) for p in paths if Path(p).suffix.lower() in IMPORT_EXTS]
         total = len(media)
         for done, path in enumerate(media, 1):
-            if not path.exists():
-                log.warning("import: not found: %s", path)
-                continue
+            if not path.is_file():
+                raise FileNotFoundError(path)
             log.info("[%d/%d] processing %s", done, total, path.name)
-            item = self._item_from_file(path, known_urls)
+            item = self._item_from_file(path, known_urls, strict=True)
             if item is None:
                 log.info("[%d/%d] skipped (already stored or empty): %s", done, total, path.name)
                 continue
@@ -126,7 +126,13 @@ class YouTubeSource:
             return
         yield from self.import_files([str(p) for p in sorted(folder.iterdir())], known_urls)
 
-    def _item_from_file(self, path: Path, known_urls: set[str]) -> RawItem | None:
+    def _item_from_file(
+        self,
+        path: Path,
+        known_urls: set[str],
+        *,
+        strict: bool = False,
+    ) -> RawItem | None:
         """Turn one audio/transcript file into a RawItem (skip unknown types & already-stored)."""
         if not path.is_file():
             return None
@@ -136,8 +142,10 @@ class YouTubeSource:
         url = f"manual://{self.cfg.kol_id}/{path.name}"
         if url in known_urls:
             return None  # already ingested; don't re-read / re-transcribe
-        text = self._read_manual_file(path, ext)
+        text = self._read_manual_file(path, ext, strict=strict)
         if not text:
+            if strict:
+                raise ValueError(f"未能从文件读取或转写文本: {path.name}")
             return None
         # Prefer the date the KOL speaks aloud (the real market day) over the filename.
         # Anchor the year to the filename date, or the file's mtime when the filename
@@ -158,18 +166,22 @@ class YouTubeSource:
             fetched_at=datetime.now(timezone.utc),
         )
 
-    def _read_manual_file(self, path: Path, ext: str) -> str:
+    def _read_manual_file(self, path: Path, ext: str, *, strict: bool = False) -> str:
         if ext in _TRANSCRIPT_EXTS:
             raw = path.read_text(encoding="utf-8", errors="ignore")
             return vtt_to_text(raw) if ext in {".vtt", ".srt"} else raw.strip()
         # audio -> transcribe via the configured backend (Azure/local)
         from ..transcribe import transcribe
         if (config.TRANSCRIBE_BACKEND or "none").lower() == "none":
+            if strict:
+                raise RuntimeError(f"未配置音视频转写后端: {path.name}")
             log.info("transcription disabled; skipping manual audio %s", path.name)
             return ""
         try:
             return transcribe(path)
         except Exception as e:  # noqa: BLE001 - one bad file shouldn't kill the batch
+            if strict:
+                raise
             log.warning("manual transcription failed for %s: %s", path.name, e)
             return ""
 

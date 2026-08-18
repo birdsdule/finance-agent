@@ -4,6 +4,7 @@ Verifies the app script runs end-to-end without raising and produces tabs from a
 seeded database — no browser, no manual clicking.
 """
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,9 @@ import pytest
 pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from distillation_kol import config  # noqa: E402
+from distillation_kol import briefing, config  # noqa: E402
+from distillation_kol.models import RawItem, Source  # noqa: E402
+from distillation_kol.store import Store  # noqa: E402
 
 DASHBOARD = Path(config.__file__).resolve().parent / "analytics" / "dashboard.py"
 
@@ -29,24 +32,64 @@ def _seed_db(path: Path) -> None:
     conn.close()
 
 
-def test_dashboard_renders_tabs(tmp_path, monkeypatch):
-    db = tmp_path / "t.db"
-    _seed_db(db)
-    # dashboard reads config.DB_PATH by default when no --db arg is parsed
+def _patch_dashboard_runtime(monkeypatch, tmp_path, db):
     monkeypatch.setattr(config, "DB_PATH", db)
+    import_dir = tmp_path / "rhino"
+    import_dir.mkdir()
+    monkeypatch.setattr(config, "IMPORT_DIR", import_dir)
+    monkeypatch.setattr(config, "IMPORT_SETTINGS_FILE", tmp_path / "import-settings.json")
+    monkeypatch.setattr(config, "IMPORT_JOB_DIR", tmp_path / "import-jobs")
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
     # keep the smoke test offline: stub the price fetch so it falls back to sentiment
     import pandas as pd
     from distillation_kol.analytics import prices
     monkeypatch.setattr(prices, "fetch_prices",
                         lambda *a, **k: pd.DataFrame(columns=["Date", "Close"]))
 
+
+def test_dashboard_renders_tabs(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed_db(db)
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+
     at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
     at.run()
     assert not at.exception
-    # a market tab + at least one stock tab (NVDA / SPY) should be present
-    assert len(at.tabs) >= 2
+    # import center, market and at least one stock tab (NVDA / SPY) should be present
+    assert len(at.tabs) >= 3
+    assert at.tabs[0].label == "📥 导入中心"
     body = " ".join(str(m.value) for m in at.markdown)
     assert "观点面板" in body  # hero header rendered
+
+
+def test_briefing_requires_explicit_generation_and_shows_failure(tmp_path, monkeypatch):
+    db = tmp_path / "t.db"
+    _seed_db(db)
+    with Store(db) as store:
+        store.add_raw_item(
+            RawItem(
+                kol_id="yt_blogger",
+                source=Source.YOUTUBE,
+                url="manual://yt_blogger/2026-08-18.txt",
+                published_at=datetime(2026, 8, 18, tzinfo=timezone.utc),
+                text="今天看多 NVDA。",
+            )
+        )
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+
+    def fail_if_called(*args, **kwargs):
+        raise RuntimeError("LLM unavailable")
+
+    monkeypatch.setattr(briefing, "build_briefing", fail_if_called)
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert any("尚未生成" in item.value for item in at.info)
+
+    generate = next(button for button in at.button if button.label == "✨ 生成简报")
+    generate.click().run()
+    assert not at.exception
+    assert any("简报生成失败：LLM unavailable" in item.value for item in at.error)
 
 
 def test_price_chart_builds_candlestick(monkeypatch):

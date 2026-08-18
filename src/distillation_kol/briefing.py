@@ -50,6 +50,14 @@ def _cache_path(kol_id: str, day: date) -> Path:
     return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}.md"
 
 
+def load_cached_briefing(kol_id: str, day: date) -> str | None:
+    """Return a persisted briefing without invoking the LLM."""
+    path = _cache_path(kol_id, day)
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8").strip()
+
+
 def _latest_day(conn, kol_id: str) -> date | None:
     row = conn.execute(
         "SELECT MAX(substr(published_at,1,10)) d FROM raw_items WHERE kol_id=?", (kol_id,)
@@ -103,8 +111,7 @@ def build_briefing(kol_id: str, day: date | None = None, call=None,
 
     urls = [r["url"] for r in rows]
     cache = _cache_path(kol_id, day)
-    if not force and cache.exists():
-        text = cache.read_text(encoding="utf-8").strip()
+    if not force and (text := load_cached_briefing(kol_id, day)) is not None:
         return BriefingResult(text, cfg.name, day, beliefs, urls, cached=True)
 
     transcript = "\n\n".join(r["text"] for r in rows)

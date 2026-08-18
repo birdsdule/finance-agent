@@ -30,8 +30,20 @@ from distillation_kol.analytics import (
 )
 from distillation_kol.analytics import prices as _prices
 from distillation_kol.analytics.prices import level_bounds, resolve_symbol
-from distillation_kol.briefing import available_days, build_briefing
+from distillation_kol.briefing import (
+    available_days,
+    build_briefing,
+    load_cached_briefing,
+)
 from distillation_kol.config import load_kols
+from distillation_kol.import_center import (
+    ACTIVE_STATUSES,
+    latest_job,
+    load_import_directory,
+    save_import_directory,
+    scan_import_folder,
+    start_import_job,
+)
 from distillation_kol.store import Store
 
 STANCE_SCORE = {"bullish": 1, "bearish": -1, "neutral": 0, "na": 0}
@@ -342,19 +354,184 @@ def _render_briefing_tab(kol_id: str) -> None:
         return
     c1, c2 = st.columns([3, 1])
     day = c1.selectbox("选择日期", options=days, format_func=lambda d: d.isoformat(), index=0)
+    try:
+        cached_text = load_cached_briefing(kol_id, day)
+    except OSError as exc:
+        st.error(f"无法读取本地简报缓存：{exc}")
+        return
     with c2:
         st.write("")
         st.write("")
-        regen = st.button("🔄 重新生成")
-    # Persistent cache lives on disk (build_briefing). A normal view reads it back
-    # instantly; only 🔄 forces a fresh LLM generation and overwrites the cache.
-    with st.spinner("正在生成简报…" if regen else "正在载入简报…"):
-        res = build_briefing(kol_id, day, force=regen)
-    if res.cached and not regen:
+        generate = st.button("🔄 重新生成" if cached_text else "✨ 生成简报")
+
+    if not generate:
+        if cached_text is None:
+            st.info("该日期的简报尚未生成。若视频正在导入，请等待导入完成；也可点击「✨ 生成简报」重试。")
+            return
         st.caption("✅ 已读取本地缓存（未重新生成）·点「🔄 重新生成」可用最新模型重算")
-    st.markdown(res.text)
-    st.download_button("⬇️ 下载简报 Markdown", res.text,
+        text = cached_text
+    else:
+        try:
+            with st.spinner("正在生成简报…"):
+                text = build_briefing(kol_id, day, force=True).text
+        except Exception as exc:  # noqa: BLE001 - keep one LLM failure from crashing the app
+            st.error(f"简报生成失败：{exc}")
+            st.info("视频与已有缓存未受影响。请稍后再次点击生成。")
+            return
+
+    st.markdown(text)
+    st.download_button("⬇️ 下载简报 Markdown", text,
                        file_name=f"{kol_id}_{day.isoformat()}_brief.md", mime="text/markdown")
+
+
+def _format_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def _render_import_job(job: dict) -> None:
+    status_text = {
+        "queued": "等待后台进程",
+        "running": "处理中",
+        "completed": "已完成",
+        "completed_with_errors": "完成（部分失败）",
+        "failed": "失败",
+    }
+    stage_text = {
+        "ingest": "转写与导入",
+        "distill": "蒸馏结构化观点",
+        "brief": "生成每日简报",
+        "done": "处理结束",
+    }
+    files = job.get("files", [])
+    finished = sum(
+        item.get("status") in {"imported", "skipped", "failed"}
+        for item in files
+    )
+    total = len(files)
+    st.markdown(f"#### 最近任务 · {status_text.get(job.get('status'), job.get('status'))}")
+    st.progress(
+        finished / total if total else 0.0,
+        text=f"{stage_text.get(job.get('stage'), job.get('stage'))} · {finished}/{total}",
+    )
+    if files:
+        labels = {
+            "pending": "等待",
+            "transcribing": "转写中",
+            "imported": "已导入",
+            "skipped": "已跳过",
+            "failed": "失败",
+        }
+        rows = [
+            {
+                "文件": item.get("name"),
+                "状态": labels.get(item.get("status"), item.get("status")),
+                "口播日期": item.get("date") or "",
+                "错误": item.get("error") or "",
+            }
+            for item in files
+        ]
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    if job.get("beliefs_added"):
+        st.caption(f"新增结构化观点：{job['beliefs_added']} 条")
+    if job.get("status") == "completed":
+        st.success("导入、蒸馏和日报生成均已完成。")
+    elif job.get("status") == "completed_with_errors":
+        st.warning("视频已尽量处理完成，部分步骤失败；详见下方错误。")
+    elif job.get("status") == "failed":
+        st.error("后台导入任务失败。")
+    elif job.get("status") in ACTIVE_STATUSES:
+        st.info("任务在独立后台进程运行；可以切换页面或关闭浏览器。")
+    if job.get("errors"):
+        with st.expander(f"错误详情（{len(job['errors'])}）"):
+            for error in job["errors"]:
+                st.code(error)
+
+
+def _render_import_tab(kol_id: str) -> None:
+    st.markdown("### 📥 视频导入中心")
+    st.caption("本地扫描与数据库去重不调用 LLM；只有观点蒸馏和日报生成会调用模型。")
+
+    directory = st.text_input(
+        "导入目录",
+        value=str(load_import_directory()),
+        key=f"import-directory-{kol_id}",
+    )
+    c1, c2 = st.columns([1, 4])
+    if c1.button("💾 保存目录", key=f"save-import-dir-{kol_id}"):
+        try:
+            save_import_directory(directory)
+        except OSError as exc:
+            st.error(f"无法保存导入目录：{exc}")
+        else:
+            st.success("导入目录已保存。")
+    if c2.button("🔎 重新扫描", key=f"rescan-import-dir-{kol_id}"):
+        st.rerun()
+
+    try:
+        job = latest_job(kol_id)
+    except OSError as exc:
+        st.error(f"无法读取导入任务状态：{exc}")
+        return
+    if job is not None:
+        _render_import_job(job)
+        if job.get("status") in ACTIVE_STATUSES:
+            if st.button("↻ 刷新任务状态", key=f"refresh-import-job-{kol_id}"):
+                st.rerun()
+            return
+
+    try:
+        candidates = scan_import_folder(kol_id, directory)
+    except NotADirectoryError:
+        st.warning(f"目录不存在：`{directory}`")
+        return
+    except OSError as exc:
+        st.error(f"无法扫描目录：{exc}")
+        return
+
+    fresh = [item for item in candidates if not item.imported]
+    imported = [item for item in candidates if item.imported]
+    st.markdown(f"**发现 {len(fresh)} 个新视频** · 已导入 {len(imported)} 个")
+    if not fresh:
+        st.success("目录中没有待导入的视频。")
+        return
+
+    preview = pd.DataFrame([
+        {
+            "文件": item.name,
+            "大小": _format_size(item.size),
+            "修改时间": pd.Timestamp(item.modified_at).tz_convert("Asia/Shanghai").strftime(
+                "%Y-%m-%d %H:%M"
+            ),
+        }
+        for item in fresh
+    ])
+    st.dataframe(preview, width="stretch", hide_index=True)
+    by_path = {item.path: item.name for item in fresh}
+    selected = st.multiselect(
+        "选择要导入的视频",
+        options=list(by_path),
+        default=list(by_path),
+        format_func=lambda path: by_path[path],
+        key=f"selected-import-files-{kol_id}",
+    )
+    if st.button(
+        f"▶ 一键导入所选视频（{len(selected)}）",
+        type="primary",
+        disabled=not selected,
+        key=f"start-import-job-{kol_id}",
+    ):
+        try:
+            save_import_directory(directory)
+            start_import_job(kol_id, selected)
+        except Exception as exc:  # noqa: BLE001 - surface launch failures in the UI
+            st.error(f"无法启动导入任务：{exc}")
+        else:
+            st.rerun()
 
 
 def render(db_path: Path, kol_id: str, top_n: int) -> None:
@@ -365,9 +542,6 @@ def render(db_path: Path, kol_id: str, top_n: int) -> None:
 
     with Store(db_path) as store:
         notes = build_notes(store.conn, kol_id)
-    if not notes:
-        st.warning("暂无数据。先运行 `dkol distill --kol <id>` 生成信念。")
-        return
 
     ranking = ticker_ranking(notes)
     rank_map = dict(ranking)
@@ -382,13 +556,18 @@ def render(db_path: Path, kol_id: str, top_n: int) -> None:
     index_tickers = [t for t, _ in ranking if is_index(t)]
     stock_tickers = [t for t, _ in ranking if not is_index(t)][:top_n]
 
-    tab_labels = ["📋 每日简报", "📊 大盘"] + [f"{t} · {rank_map[t]}" for t in stock_tickers]
+    tab_labels = ["📥 导入中心", "📋 每日简报", "📊 大盘"] + [
+        f"{t} · {rank_map[t]}" for t in stock_tickers
+    ]
     tabs = st.tabs(tab_labels)
 
     with tabs[0]:
-        _render_briefing_tab(kol_id)
+        _render_import_tab(kol_id)
 
     with tabs[1]:
+        _render_briefing_tab(kol_id)
+
+    with tabs[2]:
         if not index_tickers:
             st.info("未识别到大盘/指数类标的。")
         for t in index_tickers:
@@ -396,7 +575,7 @@ def render(db_path: Path, kol_id: str, top_n: int) -> None:
             _render_ticker(t, notes[t])
             st.divider()
 
-    for tab, ticker in zip(tabs[2:], stock_tickers):
+    for tab, ticker in zip(tabs[3:], stock_tickers):
         with tab:
             _render_ticker(ticker, notes[ticker])
 
