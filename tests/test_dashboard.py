@@ -163,7 +163,11 @@ def test_import_tab_passes_selected_database_to_scan_and_job(
     monkeypatch.setattr(dashboard, "st", fake_st)
     monkeypatch.setattr(dashboard, "load_import_directory", lambda: tmp_path)
     monkeypatch.setattr(dashboard, "save_import_directory", lambda directory: None)
-    monkeypatch.setattr(dashboard, "latest_job", lambda kol_id: None)
+    def fake_latest(kol_id, db_path=None):
+        seen["latest_db"] = db_path
+        return None
+
+    monkeypatch.setattr(dashboard, "latest_job", fake_latest)
     def fake_scan(kol_id, directory, db_path=None):
         seen["scan_db"] = db_path
         return [
@@ -186,7 +190,11 @@ def test_import_tab_passes_selected_database_to_scan_and_job(
 
     dashboard._render_import_tab("yt_blogger", selected_db)
 
-    assert seen == {"scan_db": selected_db, "job_db": selected_db}
+    assert seen == {
+        "latest_db": selected_db,
+        "scan_db": selected_db,
+        "job_db": selected_db,
+    }
 
 
 def test_briefing_tab_passes_selected_database(tmp_path, monkeypatch):
@@ -222,12 +230,20 @@ def test_briefing_tab_passes_selected_database(tmp_path, monkeypatch):
         return SimpleNamespace(text="briefing")
 
     monkeypatch.setattr(dashboard, "available_days", fake_days)
-    monkeypatch.setattr(dashboard, "load_cached_briefing", lambda *args: None)
+    def fake_cached(kol_id, day, db_path=None):
+        seen["cache_db"] = db_path
+        return None
+
+    monkeypatch.setattr(dashboard, "load_cached_briefing", fake_cached)
     monkeypatch.setattr(dashboard, "build_briefing", fake_briefing)
 
     dashboard._render_briefing_tab("yt_blogger", selected_db)
 
-    assert seen == {"days_db": selected_db, "brief_db": selected_db}
+    assert seen == {
+        "days_db": selected_db,
+        "cache_db": selected_db,
+        "brief_db": selected_db,
+    }
 
 
 def test_price_chart_builds_candlestick(monkeypatch):

@@ -355,7 +355,7 @@ def _render_briefing_tab(kol_id: str, db_path: Path) -> None:
     c1, c2 = st.columns([3, 1])
     day = c1.selectbox("选择日期", options=days, format_func=lambda d: d.isoformat(), index=0)
     try:
-        cached_text = load_cached_briefing(kol_id, day)
+        cached_text = load_cached_briefing(kol_id, day, db_path=db_path)
     except OSError as exc:
         st.error(f"无法读取本地简报缓存：{exc}")
         return
@@ -473,7 +473,7 @@ def _render_import_tab(kol_id: str, db_path: Path) -> None:
         st.rerun()
 
     try:
-        job = latest_job(kol_id)
+        job = latest_job(kol_id, db_path=db_path)
     except OSError as exc:
         st.error(f"无法读取导入任务状态：{exc}")
         return

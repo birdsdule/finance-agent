@@ -71,6 +71,58 @@ def test_build_briefing_persistent_cache(tmp_path, monkeypatch):
     assert "第 2 次" in forced.text
 
 
+def test_briefing_cache_is_scoped_by_database(tmp_path, monkeypatch):
+    default_db = tmp_path / "default.db"
+    other_db = tmp_path / "other.db"
+    _seed(default_db)
+    _seed(other_db)
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(
+        briefing,
+        "load_kols",
+        lambda: {
+            "yt_blogger": KOLConfig("yt_blogger", "RhinoFinance", "youtube"),
+        },
+    )
+    calls = []
+
+    def database_text(system, user, model=None, max_tokens=None):
+        calls.append(user)
+        return f"briefing {len(calls)}"
+
+    default_result = briefing.build_briefing(
+        "yt_blogger",
+        day=date(2026, 8, 3),
+        call=database_text,
+        db_path=default_db,
+    )
+    other_result = briefing.build_briefing(
+        "yt_blogger",
+        day=date(2026, 8, 3),
+        call=database_text,
+        db_path=other_db,
+    )
+
+    assert default_result.text == "briefing 1"
+    assert other_result.text == "briefing 2"
+    assert len(calls) == 2
+    default_cache = briefing._cache_path("yt_blogger", date(2026, 8, 3), default_db)
+    other_cache = briefing._cache_path("yt_blogger", date(2026, 8, 3), other_db)
+    assert default_cache.name == "yt_blogger_2026-08-03.md"
+    assert other_cache != default_cache
+    assert briefing.load_cached_briefing(
+        "yt_blogger",
+        date(2026, 8, 3),
+        db_path=default_db,
+    ) == "briefing 1"
+    assert briefing.load_cached_briefing(
+        "yt_blogger",
+        date(2026, 8, 3),
+        db_path=other_db,
+    ) == "briefing 2"
+
+
 def test_load_cached_briefing_never_calls_llm(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
     day = date(2026, 8, 3)

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +88,75 @@ def test_active_job_prevents_duplicate_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(import_center.subprocess, "Popen", should_not_start)
     result = import_center.start_import_job("yt_blogger", [str(tmp_path / "new.mp4")])
     assert result["id"] == "existing"
+
+
+def test_active_jobs_and_launches_are_scoped_by_database(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    db_a = tmp_path / "a.db"
+    db_a_alias = tmp_path / "nested" / ".." / "a.db"
+    db_b = tmp_path / "b.db"
+    monkeypatch.setattr(config, "DB_PATH", db_a)
+    worker_token = "db-a-token"
+    import_center.save_job(
+        {
+            "id": "db-a-active",
+            "kol_id": "yt_blogger",
+            "db_path": str(db_a),
+            "status": "running",
+            "stage": "ingest",
+            "created_at": "2026-08-11T00:00:00+00:00",
+            "pid": os.getpid(),
+            "worker_token": worker_token,
+            "errors": [],
+        }
+    )
+    import_center.write_worker_heartbeat("db-a-active", worker_token)
+    launches = []
+
+    def fake_popen(*args, **kwargs):
+        launches.append((args, kwargs))
+        return SimpleNamespace(pid=os.getpid())
+
+    monkeypatch.setattr(import_center.subprocess, "Popen", fake_popen)
+
+    same_db = import_center.start_import_job(
+        "yt_blogger",
+        [str(tmp_path / "same.txt")],
+        db_path=db_a_alias,
+    )
+    other_db = import_center.start_import_job(
+        "yt_blogger",
+        [str(tmp_path / "other.txt")],
+        db_path=db_b,
+    )
+
+    assert same_db["id"] == "db-a-active"
+    assert other_db["id"] != same_db["id"]
+    assert other_db["db_path"] == str(db_b.resolve())
+    assert len(launches) == 1
+    assert import_center.active_job("yt_blogger", db_a_alias)["id"] == "db-a-active"
+    assert import_center.active_job("yt_blogger", db_b)["id"] == other_db["id"]
+    assert import_center.latest_job("yt_blogger", db_a)["id"] == "db-a-active"
+    assert import_center.latest_job("yt_blogger", db_b)["id"] == other_db["id"]
+
+
+def test_legacy_job_without_database_only_matches_default(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    default_db = tmp_path / "default.db"
+    monkeypatch.setattr(config, "DB_PATH", default_db)
+    import_center.save_job(
+        {
+            "id": "legacy",
+            "kol_id": "yt_blogger",
+            "status": "completed",
+            "stage": "done",
+            "created_at": "2026-08-11T00:00:00+00:00",
+            "errors": [],
+        }
+    )
+
+    assert import_center.latest_job("yt_blogger", default_db)["id"] == "legacy"
+    assert import_center.latest_job("yt_blogger", tmp_path / "other.db") is None
 
 
 def test_active_job_wins_over_newer_terminal_job(monkeypatch, tmp_path):
@@ -327,6 +397,71 @@ def test_refresh_job_never_changes_terminal_state(monkeypatch, tmp_path):
 
     assert refreshed["status"] == "completed"
     assert refreshed["errors"] == []
+
+
+def test_monitor_revocation_fences_stale_worker_save(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    worker_token = "stale-token"
+    job = {
+        "id": "stale-live-worker",
+        "kol_id": "yt_blogger",
+        "status": "running",
+        "stage": "ingest",
+        "created_at": "2026-08-11T00:00:00+00:00",
+        "started_at": "2026-08-11T00:00:01+00:00",
+        "pid": 12345,
+        "worker_token": worker_token,
+        "errors": [],
+    }
+    import_center.save_job(job)
+    import_center._atomic_write_json(
+        import_center._heartbeat_path(job["id"]),
+        {
+            "job_id": job["id"],
+            "worker_token": worker_token,
+            "pid": job["pid"],
+            "updated_at": "2026-08-11T00:00:02+00:00",
+        },
+    )
+    stale_worker_copy = import_center.load_job(job["id"])
+    monkeypatch.setattr(import_center, "_pid_running", lambda pid: True)
+
+    revoked = import_center.refresh_job(job)
+
+    assert revoked["status"] == "failed"
+    assert revoked["worker_token"] is None
+    assert not import_center._heartbeat_path(job["id"]).exists()
+    stale_worker_copy["status"] = "completed"
+    stale_worker_copy["stage"] = "done"
+    with pytest.raises(import_center.WorkerLeaseLost):
+        import_center.save_worker_job(stale_worker_copy, worker_token)
+    persisted = import_center.load_job(job["id"])
+    assert persisted["status"] == "failed"
+    assert any("心跳" in error for error in persisted["errors"])
+
+
+def test_heartbeat_thread_stops_after_lease_loss(monkeypatch):
+    writes = iter([True, False])
+    monkeypatch.setattr(import_worker, "WORKER_HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        import_worker,
+        "write_worker_heartbeat",
+        lambda *args, **kwargs: next(writes),
+    )
+    monkeypatch.setattr(
+        import_worker,
+        "clear_worker_heartbeat",
+        lambda *args, **kwargs: None,
+    )
+    heartbeat = import_worker._WorkerHeartbeat("job", "token")
+
+    heartbeat.start()
+    deadline = time.monotonic() + 1
+    while heartbeat._thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert not heartbeat._thread.is_alive()
+    heartbeat.stop()
 
 
 def test_worker_continues_after_one_file_failure(monkeypatch, tmp_path):
@@ -682,3 +817,42 @@ def test_worker_all_skipped_without_errors_completes(monkeypatch, tmp_path):
 
     assert result["status"] == "completed"
     assert result["files"][0]["status"] == "skipped"
+
+
+def test_worker_saves_terminal_status_before_heartbeat_cleanup(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    import_center.save_job(
+        {
+            "id": "terminal-before-cleanup",
+            "kol_id": "yt_blogger",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    observed = []
+    original_clear = import_center.clear_worker_heartbeat
+
+    def checking_clear(job_id, worker_token=None):
+        persisted = import_center.load_job(job_id)
+        observed.append(
+            (
+                persisted["status"],
+                import_center._heartbeat_path(job_id).exists(),
+            )
+        )
+        return original_clear(job_id, worker_token)
+
+    monkeypatch.setattr(import_worker, "clear_worker_heartbeat", checking_clear)
+
+    result = import_worker.run_import_job("terminal-before-cleanup")
+
+    assert result["status"] == "completed"
+    assert observed == [("completed", True)]
+    assert not import_center._heartbeat_path(result["id"]).exists()

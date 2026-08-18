@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
 
 from . import config
@@ -46,13 +47,26 @@ class BriefingResult:
     cached: bool = False  # True when returned from the persistent cache (no LLM call)
 
 
-def _cache_path(kol_id: str, day: date) -> Path:
-    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}.md"
+def _cache_path(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None = None,
+) -> Path:
+    identity = config.db_path_identity(db_path)
+    default_identity = config.db_path_identity(config.DB_PATH)
+    suffix = ""
+    if identity != default_identity:
+        suffix = f"_{sha256(identity.encode('utf-8')).hexdigest()[:12]}"
+    return Path(config.BRIEF_CACHE_DIR) / f"{kol_id}_{day.isoformat()}{suffix}.md"
 
 
-def load_cached_briefing(kol_id: str, day: date) -> str | None:
+def load_cached_briefing(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None = None,
+) -> str | None:
     """Return a persisted briefing without invoking the LLM."""
-    path = _cache_path(kol_id, day)
+    path = _cache_path(kol_id, day, db_path)
     if not path.exists():
         return None
     return path.read_text(encoding="utf-8").strip()
@@ -70,7 +84,7 @@ def available_days(
     db_path: str | Path | None = None,
 ) -> list[date]:
     """Distinct dates that have imported video(s), newest first (for the UI picker)."""
-    with Store(db_path if db_path is not None else config.DB_PATH) as st:
+    with Store(config.resolve_db_path(db_path)) as st:
         rows = st.conn.execute(
             "SELECT DISTINCT substr(published_at,1,10) d FROM raw_items "
             "WHERE kol_id=? AND published_at IS NOT NULL ORDER BY d DESC", (kol_id,),
@@ -88,16 +102,17 @@ def build_briefing(
     """Generate (or load) a briefing for one day's video(s).
 
     Read-through persistent cache: once generated, the raw text is stored under
-    config.BRIEF_CACHE_DIR/<kol>_<day>.md and reused on later calls so repeated
-    dashboard views / `dkol brief` runs don't re-hit the LLM. Pass force=True to
-    regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
+    config.BRIEF_CACHE_DIR and reused only for the same normalized database path.
+    The default database keeps the legacy <kol>_<day>.md filename. Pass force=True
+    to regenerate (e.g. a fresh import for that day, or the dashboard's 🔄 button).
     `call` defaults to llm.call_text.
     """
     if call is None:
         from .llm import call_text as call
 
     cfg = load_kols()[kol_id]
-    with Store(db_path if db_path is not None else config.DB_PATH) as st:
+    resolved_db_path = config.resolve_db_path(db_path)
+    with Store(resolved_db_path) as st:
         conn = st.conn
         if day is None:
             day = _latest_day(conn, kol_id)
@@ -118,8 +133,10 @@ def build_briefing(
         return BriefingResult(f"（{iso} 当天没有已导入的视频）", cfg.name, day)
 
     urls = [r["url"] for r in rows]
-    cache = _cache_path(kol_id, day)
-    if not force and (text := load_cached_briefing(kol_id, day)) is not None:
+    cache = _cache_path(kol_id, day, resolved_db_path)
+    if not force and (
+        text := load_cached_briefing(kol_id, day, resolved_db_path)
+    ) is not None:
         return BriefingResult(text, cfg.name, day, beliefs, urls, cached=True)
 
     transcript = "\n\n".join(r["text"] for r in rows)
