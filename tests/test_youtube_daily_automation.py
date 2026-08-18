@@ -141,7 +141,8 @@ class FakeImports:
         self.start_error = None
         self.quick_status = "queued"
 
-    def job(self, job_id, paths, *, status, errors=None):
+    def job(self, job_id, paths, *, status, errors=None, file_states=None):
+        file_states = file_states or {}
         job = {
             "id": job_id,
             "kol_id": "yt_blogger",
@@ -152,7 +153,20 @@ class FakeImports:
                 if status not in {"queued", "running"}
                 else None
             ),
-            "files": [{"path": str(Path(path).resolve())} for path in paths],
+            "files": [
+                {
+                    "path": str(Path(path).resolve()),
+                    "name": Path(path).name,
+                    "status": file_states.get(str(Path(path).resolve()), {}).get(
+                        "status",
+                        "pending",
+                    ),
+                    "error": file_states.get(str(Path(path).resolve()), {}).get(
+                        "error"
+                    ),
+                }
+                for path in paths
+            ],
             "errors": errors or [],
         }
         self.jobs[job_id] = job
@@ -408,6 +422,34 @@ def test_download_configuration_failure_stops_remaining_downloads(
     assert "extension_missing" in record.error
 
 
+def test_first_run_configuration_failure_keeps_newest_only_bootstrap_on_retry(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    failure = DownloaderConfigError("extension_missing", "extension is missing")
+    downloader, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0], VIDEO_IDS[1], VIDEO_IDS[2]),
+        failures={VIDEO_IDS[0]: failure},
+    )
+
+    first = _run(settings, imports)
+    failed_state = StateStore(settings).load()
+    downloader.failures.clear()
+    second = _run(settings, imports)
+
+    assert first.outcome == RunOutcome.CONFIGURATION_ERROR
+    assert failed_state.last_known_video_id is None
+    assert failed_state.videos[VIDEO_IDS[0]].download_status == VideoStatus.DISCOVERED
+    assert failed_state.videos[VIDEO_IDS[0]].final_status == VideoStatus.DISCOVERED
+    assert failed_state.videos[VIDEO_IDS[0]].error is None
+    assert second.selected_video_ids == (VIDEO_IDS[0],)
+    assert downloader.download_calls == [VIDEO_IDS[0], VIDEO_IDS[0]]
+    assert len(imports.start_calls) == 1
+
+
 def test_unrelated_active_import_defers_downloaded_files(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     downloader, imports, _ = _install_fakes(
@@ -431,6 +473,94 @@ def test_unrelated_active_import_defers_downloaded_files(monkeypatch, tmp_path):
     record = StateStore(settings).load().videos[VIDEO_IDS[0]]
     assert record.final_status == VideoStatus.DOWNLOADED
     assert record.import_job_id is None
+
+
+def test_crash_after_import_start_attaches_matching_active_job_on_next_run(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(
+        monkeypatch,
+        tmp_path,
+        _entries(VIDEO_IDS[0]),
+    )
+    original_mark_import_running = daily._mark_import_running
+
+    def crash_before_state_marking(*args, **kwargs):
+        raise KeyboardInterrupt("simulated crash")
+
+    monkeypatch.setattr(daily, "_mark_import_running", crash_before_state_marking)
+    with pytest.raises(KeyboardInterrupt, match="simulated crash"):
+        _run(settings, imports)
+
+    crashed = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert crashed.final_status == VideoStatus.DOWNLOADED
+    assert crashed.import_job_id is None
+    assert len(imports.start_calls) == 1
+
+    monkeypatch.setattr(daily, "_mark_import_running", original_mark_import_running)
+    imports.active_value = imports.jobs["job-1"]
+    recovered = _run(settings, imports)
+
+    attached = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert recovered.outcome == RunOutcome.IMPORT_RUNNING
+    assert len(imports.start_calls) == 1
+    assert attached.import_job_id == "job-1"
+    assert attached.final_status == VideoStatus.IMPORT_RUNNING
+
+    imports.active_value = None
+    imports.jobs["job-1"]["status"] = "completed"
+    imports.jobs["job-1"]["files"][0]["status"] = "imported"
+    imports.jobs["job-1"]["finished_at"] = "2026-08-18T01:00:00+00:00"
+    _run(settings, imports)
+
+    completed = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert completed.final_status == VideoStatus.COMPLETED
+    assert len(imports.start_calls) == 1
+
+
+def test_matching_active_job_attaches_subset_and_defers_unrelated_pending_paths(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    first_path = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    second_path = tmp_path / f"{VIDEO_IDS[1]}.mp4"
+    first_path.write_bytes(b"first")
+    second_path.write_bytes(b"second")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[1],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=first_path,
+                final_status=VideoStatus.DOWNLOADED,
+            ),
+            VIDEO_IDS[1]: _record(
+                VIDEO_IDS[1],
+                path=second_path,
+                final_status=VideoStatus.DOWNLOADED,
+            ),
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    imports.active_value = imports.job(
+        "matching-job",
+        [first_path],
+        status="running",
+    )
+
+    result = _run(settings, imports)
+
+    state = StateStore(settings).load()
+    assert result.outcome == RunOutcome.DEFERRED
+    assert imports.start_calls == []
+    assert state.videos[VIDEO_IDS[0]].import_job_id == "matching-job"
+    assert state.videos[VIDEO_IDS[0]].final_status == VideoStatus.IMPORT_RUNNING
+    assert state.videos[VIDEO_IDS[1]].import_job_id is None
+    assert state.videos[VIDEO_IDS[1]].final_status == VideoStatus.DOWNLOADED
 
 
 def test_one_import_job_receives_all_successful_downloads(monkeypatch, tmp_path):
@@ -542,6 +672,99 @@ def test_import_status_synchronization_updates_video_records(
         assert record.error == "explicit import error"
 
 
+@pytest.mark.parametrize("job_status", ["completed_with_errors", "failed"])
+def test_terminal_import_maps_mixed_file_results_independently(
+    monkeypatch,
+    tmp_path,
+    job_status,
+):
+    settings = _settings(tmp_path)
+    successful_path = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    failed_path = tmp_path / f"{VIDEO_IDS[1]}.mp4"
+    successful_path.write_bytes(b"successful")
+    failed_path.write_bytes(b"failed")
+    records = {
+        VIDEO_IDS[0]: _record(
+            VIDEO_IDS[0],
+            path=successful_path,
+            final_status=VideoStatus.IMPORT_RUNNING,
+            import_job_id="mixed-job",
+        ),
+        VIDEO_IDS[1]: _record(
+            VIDEO_IDS[1],
+            path=failed_path,
+            final_status=VideoStatus.IMPORT_RUNNING,
+            import_job_id="mixed-job",
+        ),
+    }
+    _seed(settings, last_known=VIDEO_IDS[1], records=records)
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    imports.job(
+        "mixed-job",
+        [successful_path, failed_path],
+        status=job_status,
+        errors=[f"{failed_path.name}: decoder exploded"],
+        file_states={
+            str(successful_path.resolve()): {"status": "imported"},
+            str(failed_path.resolve()): {
+                "status": "failed",
+                "error": "decoder exploded",
+            },
+        },
+    )
+
+    _run(settings, imports)
+
+    state = StateStore(settings).load()
+    successful = state.videos[VIDEO_IDS[0]]
+    failed = state.videos[VIDEO_IDS[1]]
+    assert successful.final_status == VideoStatus.COMPLETED
+    assert successful.error is None
+    assert successful.retryable is False
+    assert failed.final_status == VideoStatus.FAILED
+    assert failed.error == "decoder exploded"
+    assert failed.retryable is True
+    assert failed.download_path == str(failed_path.resolve())
+
+
+def test_post_import_job_error_marks_successful_files_completed_with_errors(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    downloaded = tmp_path / f"{VIDEO_IDS[0]}.mp4"
+    downloaded.write_bytes(b"downloaded")
+    _seed(
+        settings,
+        last_known=VIDEO_IDS[0],
+        records={
+            VIDEO_IDS[0]: _record(
+                VIDEO_IDS[0],
+                path=downloaded,
+                final_status=VideoStatus.IMPORT_RUNNING,
+                import_job_id="briefing-job",
+            )
+        },
+    )
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    imports.job(
+        "briefing-job",
+        [downloaded],
+        status="completed_with_errors",
+        errors=["2026-08-18 日报生成失败: model unavailable"],
+        file_states={
+            str(downloaded.resolve()): {"status": "imported"},
+        },
+    )
+
+    _run(settings, imports)
+
+    record = StateStore(settings).load().videos[VIDEO_IDS[0]]
+    assert record.final_status == VideoStatus.COMPLETED_WITH_ERRORS
+    assert record.error == "2026-08-18 日报生成失败: model unavailable"
+    assert record.retryable is False
+
+
 def test_fast_import_completion_is_synchronized_before_return(monkeypatch, tmp_path):
     settings = _settings(tmp_path)
     _, imports, _ = _install_fakes(
@@ -593,6 +816,61 @@ def test_transient_discovery_failure_is_explicit_and_retryable(monkeypatch, tmp_
         (settings.runs_dir / f"{result.run_id}.json").read_text(encoding="utf-8")
     )
     assert payload["errors"] == list(result.errors)
+
+
+def test_run_record_error_redaction_removes_headers_assignments_and_signed_queries(
+    monkeypatch,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
+    secrets = (
+        "authorization-secret",
+        "standalone-bearer-secret",
+        "api-underscore-secret",
+        "api-hyphen-secret",
+        "access-secret",
+        "token-secret",
+        "password-secret",
+        "cookie-secret",
+        "csrf-secret",
+        "refresh-secret",
+        "query-api-secret",
+        "signed-secret",
+        "signed-credential-secret",
+        "signed-session-secret",
+    )
+    message = (
+        "navigation failed; Authorization: Bearer authorization-secret\n"
+        "Bearer standalone-bearer-secret api_key=api-underscore-secret "
+        "api-key:api-hyphen-secret access_token=access-secret "
+        "token=token-secret password=password-secret\n"
+        "Cookie: session=cookie-secret; csrf=csrf-secret; Path=/; HttpOnly\n"
+        "Set-Cookie: refresh=refresh-secret; Path=/; Secure\n"
+        "https://api.example.test/run?api_key=query-api-secret&safe=value "
+        "https://cdn.example.test/video.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        "&X-Amz-Credential=signed-credential-secret"
+        "&X-Amz-Signature=signed-secret"
+        "&X-Amz-Security-Token=signed-session-secret"
+    )
+
+    async def fail_discovery(page, settings):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
+
+    result = _run(settings, imports)
+    persisted = load_run_record(result.run_id, settings)
+    redacted = result.errors[0]
+
+    assert "navigation failed" in redacted
+    assert "api.example.test/run" in redacted
+    assert "cdn.example.test/video.mp4" in redacted
+    assert "Cookie: <redacted>" in redacted
+    assert "Set-Cookie: <redacted>" in redacted
+    assert "<redacted>" in redacted
+    assert all(secret not in redacted for secret in secrets)
+    assert persisted.errors == result.errors
 
 
 def test_run_records_are_immutable_and_include_full_result(monkeypatch, tmp_path):

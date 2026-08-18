@@ -150,7 +150,7 @@ def select_playlist_videos(
     ordered_entries = _deduplicate_entries(entries)
     if not ordered_entries:
         return []
-    if state.last_known_video_id is None and not state.videos:
+    if state.last_known_video_id is None:
         return ordered_entries[:1]
 
     resolved = config.load_automation_settings() if settings is None else settings

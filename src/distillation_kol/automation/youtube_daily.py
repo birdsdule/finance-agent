@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .. import config
 from ..file_lock import advisory_file_lock
@@ -48,10 +49,47 @@ _SAFE_BASELINE_FINAL_STATUSES = {
     VideoStatus.FORMAT_UNAVAILABLE,
 }
 _URL_PATTERN = re.compile(r"https?://[^\s<>'\"]+")
-_SENSITIVE_PATTERN = re.compile(
-    r"(?i)\b(authorization|cookie|token|signature|sig|key|credential)"
-    r"\s*[:=]\s*[^\s,;]+"
+_AUTHORIZATION_PATTERN = re.compile(
+    r"(?i)\bauthorization(?P<separator>\s*[:=]\s*)"
+    r"(?:(?:bearer|basic)\s+)?[^\s,;]+"
 )
+_BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
+_COOKIE_PATTERN = re.compile(
+    r"(?im)\b(?P<name>set-cookie|cookie)(?P<separator>\s*[:=]\s*)[^\r\n]*"
+)
+_SENSITIVE_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(?P<name>"
+    r"api[_-]?key|access[_-]?token|token|password|"
+    r"sig(?:nature)?|credential|security[_-]?token"
+    r")(?P<separator>\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+_SENSITIVE_QUERY_KEYS = {
+    "api_key",
+    "api-key",
+    "apikey",
+    "access_token",
+    "access-token",
+    "token",
+    "password",
+    "authorization",
+    "auth",
+    "credential",
+    "security_token",
+    "security-token",
+}
+_SIGNED_QUERY_KEYS = {
+    "sig",
+    "signature",
+    "policy",
+    "expires",
+    "key-pair-id",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-amz-signature",
+    "x-goog-credential",
+    "x-goog-signature",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +241,7 @@ def _run_locked(
             progress.errors.extend(sync_errors)
             progress.retryable = sync_retryable
         state = store.load()
-        first_state = state.last_known_video_id is None and not state.videos
+        first_state = state.last_known_video_id is None
         entries, selected, browser_error = _discover_and_download(
             store=store,
             state=state,
@@ -374,7 +412,10 @@ def _discover_and_download(
                     downloaded_path = downloader.download(entry)
                 except DownloaderError as exc:
                     message = _downloader_error(exc)
-                    _fail_download(store, entry.video_id, message, exc.retryable)
+                    if isinstance(exc, DownloaderConfigError) and first_state:
+                        _rollback_download_configuration_failure(store, entry.video_id)
+                    else:
+                        _fail_download(store, entry.video_id, message, exc.retryable)
                     progress.errors.append(message)
                     progress.retryable = progress.retryable or exc.retryable
                     if isinstance(exc, DownloaderConfigError):
@@ -517,6 +558,30 @@ def _fail_download(
     store.update(mutation)
 
 
+def _rollback_download_configuration_failure(
+    store: StateStore,
+    video_id: str,
+) -> None:
+    def mutation(state: AutomationState) -> AutomationState:
+        record = state.videos[video_id]
+        videos = dict(state.videos)
+        videos[video_id] = replace(
+            record,
+            download_status=VideoStatus.DISCOVERED,
+            download_path=None,
+            error=None,
+            import_job_id=None,
+            final_status=VideoStatus.DISCOVERED,
+            completed_at=None,
+            retryable=False,
+            updated_at=_utc_now().isoformat(),
+            processing_run_id=None,
+        )
+        return replace(state, videos=videos)
+
+    store.update(mutation)
+
+
 def _advance_baseline(
     store: StateStore,
     entries: list[PlaylistVideo],
@@ -602,39 +667,36 @@ def _synchronize_import_jobs(
                 raise RuntimeError(
                     f"Import job {job_id} has unsupported status {status!r}."
                 )
-            file_paths = _job_file_paths(job)
-            missing_paths = [
-                record.download_path
-                for record in state.videos.values()
-                if record.import_job_id == job_id
-                and _normalized_path(record.download_path) not in file_paths
-            ]
-            if missing_paths:
-                raise RuntimeError(
-                    f"Import job {job_id} did not include every assigned downloaded file."
-                )
+            file_entries = _job_file_entries(job)
             error = _job_error(job, status)
             _apply_import_status(
                 store,
                 job_id=job_id,
                 status=status,
-                file_paths=file_paths,
+                file_entries=file_entries,
                 error=error,
+                post_import_error=_job_post_import_error(job),
                 completed_at=_job_finished_at(job),
             )
+            file_failure_errors = _job_file_failure_errors(job)
             if status == "failed":
                 errors.append(error)
                 retryable = True
             elif status == "completed_with_errors":
                 errors.append(error)
+                retryable = retryable or bool(file_failure_errors)
+            elif file_failure_errors:
+                errors.extend(file_failure_errors)
+                retryable = True
         except Exception as exc:
             message = _safe_error(exc)
             _apply_import_status(
                 store,
                 job_id=job_id,
                 status="failed",
-                file_paths=None,
+                file_entries=None,
                 error=message,
+                post_import_error=None,
                 completed_at=None,
             )
             errors.append(message)
@@ -647,8 +709,9 @@ def _apply_import_status(
     *,
     job_id: str,
     status: str,
-    file_paths: set[str] | None,
+    file_entries: dict[str, dict[str, Any]] | None,
     error: str | None,
+    post_import_error: str | None,
     completed_at: str | None,
 ) -> None:
     def mutation(state: AutomationState) -> AutomationState:
@@ -660,14 +723,42 @@ def _apply_import_status(
             normalized_path = _normalized_path(record.download_path)
             record_status = status
             record_error = error
-            if file_paths is not None and (
-                normalized_path is None or normalized_path not in file_paths
-            ):
+            file_entry = (
+                file_entries.get(normalized_path)
+                if file_entries is not None and normalized_path is not None
+                else None
+            )
+            file_status = (
+                str(file_entry.get("status", "")).casefold()
+                if file_entry is not None
+                else ""
+            )
+            if file_entries is not None and file_entry is None:
                 record_status = "failed"
                 record_error = (
                     f"Import job {job_id} did not include downloaded file "
                     f"for video {video_id}."
                 )
+            elif status in _TERMINAL_IMPORT_STATUSES and file_status == "failed":
+                record_status = "failed"
+                raw_file_error = file_entry.get("error") if file_entry is not None else None
+                record_error = (
+                    _safe_error(raw_file_error)
+                    if isinstance(raw_file_error, str) and raw_file_error.strip()
+                    else f"Import job {job_id} failed to import video {video_id}."
+                )
+            elif (
+                status in _TERMINAL_IMPORT_STATUSES
+                and file_status in {"imported", "skipped"}
+            ):
+                if post_import_error:
+                    record_status = "completed_with_errors"
+                    record_error = post_import_error
+                else:
+                    record_status = "completed"
+                    record_error = None
+            elif status == "failed":
+                record_status = "failed"
             if record_status in _ACTIVE_IMPORT_STATUSES:
                 videos[video_id] = replace(
                     record,
@@ -728,6 +819,7 @@ def _downloaded_records(state: AutomationState) -> list[tuple[str, str]]:
         if (
             record.download_status != VideoStatus.DOWNLOADED
             or record.final_status in terminal
+            or record.import_job_id is not None
             or not record.download_path
         ):
             continue
@@ -767,6 +859,18 @@ def _start_or_defer_import(
 
     if current is not None:
         if pending:
+            current_id = current.get("id")
+            if not isinstance(current_id, str) or not current_id:
+                message = "Import center returned an active job without a valid ID."
+                progress.errors.append(message)
+                progress.retryable = True
+                return RunOutcome.RETRYABLE_FAILURE, RunStatus.FAILURE
+            matched, unmatched = _partition_pending_for_job(pending, current)
+            if matched:
+                progress.import_job_id = current_id
+                _mark_import_running(store, matched, current_id)
+                if not unmatched:
+                    return RunOutcome.IMPORT_RUNNING, RunStatus.DEFERRED
             return RunOutcome.DEFERRED, RunStatus.DEFERRED
         return RunOutcome.IMPORT_RUNNING, RunStatus.DEFERRED
     if not pending:
@@ -781,12 +885,13 @@ def _start_or_defer_import(
             raise RuntimeError(
                 "Import center returned a job for a different KOL or database."
             )
-        requested_paths = {_normalized_path(path) for path in paths}
-        job_paths = _job_file_paths(job)
-        if None in requested_paths or not requested_paths.issubset(job_paths):
+        matched, unmatched = _partition_pending_for_job(pending, job)
+        if not matched:
             return RunOutcome.DEFERRED, RunStatus.DEFERRED
         progress.import_job_id = job["id"]
-        _mark_import_running(store, pending, job["id"])
+        _mark_import_running(store, matched, job["id"])
+        if unmatched:
+            return RunOutcome.DEFERRED, RunStatus.DEFERRED
     except Exception as exc:
         message = _safe_error(exc)
         progress.errors.append(message)
@@ -812,14 +917,16 @@ def _start_or_defer_import(
                 store,
                 job_id=progress.import_job_id,
                 status=status,
-                file_paths=_job_file_paths(refreshed),
+                file_entries=_job_file_entries(refreshed),
                 error=_job_error(refreshed, status),
+                post_import_error=_job_post_import_error(refreshed),
                 completed_at=_job_finished_at(refreshed),
             )
             if status == "completed":
                 return RunOutcome.COMPLETED, RunStatus.SUCCESS
             if status == "completed_with_errors":
                 progress.errors.append(_job_error(refreshed, status))
+                progress.retryable = bool(_job_file_failure_errors(refreshed))
                 return RunOutcome.COMPLETED_WITH_ERRORS, RunStatus.SUCCESS
             progress.errors.append(_job_error(refreshed, status))
             progress.retryable = True
@@ -909,17 +1016,36 @@ def _job_matches_scope(
 
 
 def _job_file_paths(job: dict[str, Any]) -> set[str]:
+    return set(_job_file_entries(job))
+
+
+def _job_file_entries(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     files = job.get("files")
     if not isinstance(files, list):
-        return set()
-    paths: set[str] = set()
+        return {}
+    entries: dict[str, dict[str, Any]] = {}
     for item in files:
         if not isinstance(item, dict):
             continue
         normalized = _normalized_path(item.get("path"))
         if normalized is not None:
-            paths.add(normalized)
-    return paths
+            entries[normalized] = item
+    return entries
+
+
+def _partition_pending_for_job(
+    pending: list[tuple[str, str]],
+    job: dict[str, Any],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    job_paths = _job_file_paths(job)
+    matched: list[tuple[str, str]] = []
+    unmatched: list[tuple[str, str]] = []
+    for item in pending:
+        normalized = _normalized_path(item[1])
+        (matched if normalized is not None and normalized in job_paths else unmatched).append(
+            item
+        )
+    return matched, unmatched
 
 
 def _job_finished_at(job: dict[str, Any]) -> str | None:
@@ -934,6 +1060,51 @@ def _job_error(job: dict[str, Any], status: str) -> str:
         if messages:
             return "; ".join(messages)
     return f"Import job {job.get('id', '<unknown>')} finished with status {status}."
+
+
+def _job_file_failure_errors(job: dict[str, Any]) -> list[str]:
+    messages: list[str] = []
+    for item in _job_file_entries(job).values():
+        if str(item.get("status", "")).casefold() != "failed":
+            continue
+        raw_error = item.get("error")
+        if isinstance(raw_error, str) and raw_error.strip():
+            messages.append(_safe_error(raw_error))
+    return messages
+
+
+def _job_post_import_error(job: dict[str, Any]) -> str | None:
+    raw_errors = job.get("errors")
+    if not isinstance(raw_errors, list):
+        return None
+    failed_entries = [
+        item
+        for item in _job_file_entries(job).values()
+        if str(item.get("status", "")).casefold() == "failed"
+    ]
+    remaining: list[str] = []
+    for raw_error in raw_errors:
+        if not isinstance(raw_error, str) or not raw_error.strip():
+            continue
+        if any(_error_belongs_to_failed_file(raw_error, item) for item in failed_entries):
+            continue
+        remaining.append(_safe_error(raw_error))
+    return "; ".join(remaining) or None
+
+
+def _error_belongs_to_failed_file(
+    job_error: str,
+    file_entry: dict[str, Any],
+) -> bool:
+    error_text = str(file_entry.get("error") or "").strip()
+    name = str(file_entry.get("name") or "").strip()
+    path = file_entry.get("path")
+    if not name and isinstance(path, str):
+        name = Path(path).name
+    return bool(
+        (error_text and error_text in job_error)
+        and (not name or name in job_error or job_error.strip() == error_text)
+    )
 
 
 def _normalized_path(value: object) -> str | None:
@@ -987,13 +1158,46 @@ def _downloader_error(error: DownloaderError) -> str:
 
 def _safe_error(error: object) -> str:
     text = str(error).strip() or type(error).__name__
-    text = _SENSITIVE_PATTERN.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _COOKIE_PATTERN.sub(
+        lambda match: f"{match.group('name')}{match.group('separator')}<redacted>",
+        text,
+    )
+    text = _AUTHORIZATION_PATTERN.sub(
+        lambda match: f"Authorization{match.group('separator')}<redacted>",
+        text,
+    )
+    text = _BEARER_PATTERN.sub("Bearer <redacted>", text)
 
     def redact_url(match: re.Match[str]) -> str:
-        value = match.group(0)
-        return value if "youtube.com/watch?v=" in value and "&" not in value else "<redacted-url>"
+        raw = match.group(0)
+        try:
+            parsed = urlsplit(raw)
+            query = parse_qsl(parsed.query, keep_blank_values=True)
+        except ValueError:
+            return "<redacted-url>"
+        query_keys = {key.casefold() for key, _ in query}
+        signed = bool(query_keys & _SIGNED_QUERY_KEYS)
+        redacted_query = [
+            (
+                key,
+                "<redacted>"
+                if signed or key.casefold() in _SENSITIVE_QUERY_KEYS
+                else value,
+            )
+            for key, value in query
+        ]
+        return urlunsplit(
+            parsed._replace(query=urlencode(redacted_query, doseq=True, safe="<>"))
+        )
 
-    return _URL_PATTERN.sub(redact_url, text)[:2000]
+    text = _URL_PATTERN.sub(redact_url, text)
+    text = _SENSITIVE_ASSIGNMENT_PATTERN.sub(
+        lambda match: (
+            f"{match.group('name')}{match.group('separator')}<redacted>"
+        ),
+        text,
+    )
+    return text[:2000]
 
 
 def _append_unique(values: list[str], value: str) -> None:
