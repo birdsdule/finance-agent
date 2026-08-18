@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +17,7 @@ from distillation_kol import config
 from distillation_kol.automation import (
     AutomationLaunchError,
     InProgressRunRecord,
+    LaunchCleanupError,
     RunOutcome,
     RunRecord,
     RunStatus,
@@ -30,6 +33,7 @@ from distillation_kol.automation.launch_handoff import (
     LaunchMarker,
     LaunchMarkerError,
     launch_marker_path,
+    load_launch_cleanup_markers,
     load_launch_marker,
     save_launch_marker,
 )
@@ -44,6 +48,19 @@ def _settings(tmp_path):
         {"DKOL_AUTOMATION_ROOT": str(tmp_path / "automation")},
         project_root=tmp_path,
     )
+
+
+def _make_coordinator_lock_held(monkeypatch):
+    real_lock = control.advisory_file_lock
+
+    @contextmanager
+    def fake_lock(path, message, **kwargs):
+        if path.name == ".youtube-daily.lock":
+            raise TimeoutError(message)
+        with real_lock(path, message, **kwargs):
+            yield
+
+    monkeypatch.setattr(control, "advisory_file_lock", fake_lock)
 
 
 def test_status_aggregates_latest_run_video_import_and_active_pid(tmp_path, monkeypatch):
@@ -106,6 +123,7 @@ def test_status_aggregates_latest_run_video_import_and_active_pid(tmp_path, monk
             "stage": "ingest",
         },
     )
+    _make_coordinator_lock_held(monkeypatch)
 
     status = control.get_automation_status(settings, db_path=tmp_path / "selected.db")
 
@@ -115,6 +133,47 @@ def test_status_aggregates_latest_run_video_import_and_active_pid(tmp_path, monk
     assert status.latest_import_job["id"] == "job-2"
     assert status.active_run.run_id == "run-2"
     assert status.active_pid_running is True
+    assert status.errors == ()
+
+
+def test_status_reports_held_coordinator_lock_when_marker_is_missing(
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(control, "get_scheduled_task_status", lambda value: None)
+    monkeypatch.setattr(control, "latest_job", lambda kol_id, db_path=None: None)
+    _make_coordinator_lock_held(monkeypatch)
+
+    status = control.get_automation_status(settings)
+
+    assert status.active_run is None
+    assert status.active_pid_running is True
+    assert status.errors == ()
+
+
+def test_status_removes_stale_marker_when_coordinator_lock_is_free(
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    save_in_progress_run_record(
+        InProgressRunRecord(
+            run_id="stale-run",
+            started_at="2026-08-18T02:00:00+00:00",
+            playlist_url=settings.playlist_url,
+            pid=os.getpid(),
+        ),
+        settings,
+    )
+    monkeypatch.setattr(control, "get_scheduled_task_status", lambda value: None)
+    monkeypatch.setattr(control, "latest_job", lambda kol_id, db_path=None: None)
+
+    status = control.get_automation_status(settings)
+
+    assert status.active_run is None
+    assert status.active_pid_running is False
+    assert not list(settings.runs_dir.glob("*.in-progress.json"))
     assert status.errors == ()
 
 
@@ -144,6 +203,11 @@ def test_launch_uses_argv_absolute_cwd_log_and_detached_options(tmp_path, monkey
     selected_db = tmp_path / "selected.db"
     calls = []
     monkeypatch.setenv("DKOL_TEST_SECRET", "do-not-persist")
+    monkeypatch.setattr(
+        control,
+        "_process_creation_identity",
+        lambda pid, process=None: f"test-creation:{pid}",
+    )
 
     def launcher(args, **kwargs):
         calls.append((args, kwargs))
@@ -186,6 +250,7 @@ def test_launch_uses_argv_absolute_cwd_log_and_detached_options(tmp_path, monkey
         "youtube-daily",
     )
     assert marker.expected_db == str(selected_db.resolve())
+    assert marker.child_creation_identity == "test-creation:4321"
     assert kwargs["env"][LAUNCH_TOKEN_ENV] == marker.token
     marker_text = launch_marker_path(settings).read_text(encoding="utf-8")
     assert "do-not-persist" not in marker_text
@@ -287,7 +352,38 @@ def test_launch_replaces_fresh_marker_for_dead_child(tmp_path, monkeypatch):
     assert marker.child_pid == 4321
 
 
-def test_launch_does_not_duplicate_live_active_marker(tmp_path):
+def test_launch_replaces_fresh_marker_when_pid_creation_identity_was_reused(
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    current_identity = control._process_creation_identity(os.getpid())
+    assert current_identity is not None
+    stale_token = "e" * 32
+    save_launch_marker(
+        LaunchMarker(
+            token=stale_token,
+            child_pid=os.getpid(),
+            created_at=datetime.now(timezone.utc).isoformat(),
+            expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
+            expected_db=str((tmp_path / "old.db").resolve()),
+            child_creation_identity=f"{current_identity}-previous",
+        ),
+        settings,
+    )
+
+    launched = control.launch_youtube_daily_process(
+        settings,
+        launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+        working_directory=tmp_path,
+    )
+
+    marker = load_launch_marker(settings)
+    assert launched.launched is True
+    assert marker is not None
+    assert marker.token != stale_token
+
+
+def test_launch_does_not_duplicate_live_active_marker(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     marker = InProgressRunRecord(
         run_id="active-run",
@@ -306,6 +402,7 @@ def test_launch_does_not_duplicate_live_active_marker(tmp_path):
         ),
         settings,
     )
+    _make_coordinator_lock_held(monkeypatch)
 
     launched = control.launch_youtube_daily_process(
         settings,
@@ -320,18 +417,32 @@ def test_launch_does_not_duplicate_live_active_marker(tmp_path):
     assert load_launch_marker(settings) is None
 
 
+def test_launch_reconciles_live_pid_marker_when_coordinator_lock_is_free(tmp_path):
+    settings = _settings(tmp_path)
+    save_in_progress_run_record(
+        InProgressRunRecord(
+            run_id="stale-reused-run",
+            started_at="2026-08-18T02:00:00+00:00",
+            playlist_url=settings.playlist_url,
+            pid=os.getpid(),
+        ),
+        settings,
+    )
+
+    launched = control.launch_youtube_daily_process(
+        settings,
+        launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+        working_directory=tmp_path,
+    )
+
+    assert launched.launched is True
+    assert launched.pid == 4321
+    assert not list(settings.runs_dir.glob("*.in-progress.json"))
+
+
 def test_launch_does_not_duplicate_held_coordinator_lock(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
-    real_lock = control.advisory_file_lock
-
-    @contextmanager
-    def fake_lock(path, message, **kwargs):
-        if path.name == ".youtube-daily.lock":
-            raise TimeoutError(message)
-        with real_lock(path, message, **kwargs):
-            yield
-
-    monkeypatch.setattr(control, "advisory_file_lock", fake_lock)
+    _make_coordinator_lock_held(monkeypatch)
 
     launched = control.launch_youtube_daily_process(
         settings,
@@ -341,6 +452,7 @@ def test_launch_does_not_duplicate_held_coordinator_lock(tmp_path, monkeypatch):
 
     assert launched.launched is False
     assert launched.reason == "coordinator_lock"
+    assert launched.pid is None
 
 
 def test_launch_failure_is_safe_and_keeps_diagnostic_log(tmp_path):
@@ -486,3 +598,194 @@ def test_marker_failure_stops_exact_child_before_next_launch(
     marker = load_launch_marker(settings)
     assert marker is not None
     assert marker.child_pid == os.getpid()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process-handle behavior")
+def test_pid_running_is_false_for_exited_child_with_open_handle():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child.wait(timeout=5)
+
+    assert child._handle is not None
+    assert control._pid_running(child.pid) is False
+
+
+def test_failed_cleanup_persists_emergency_marker_blocks_and_clears(
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    calls = []
+
+    class UnstoppableProcess:
+        pid = child.pid
+
+        def terminate(self):
+            calls.append("terminate")
+            raise OSError("terminate failed")
+
+        def wait(self, *, timeout):
+            calls.append(("wait", timeout))
+            raise subprocess.TimeoutExpired("youtube-daily", timeout)
+
+        def kill(self):
+            calls.append("kill")
+            raise OSError("kill failed")
+
+        def poll(self):
+            return child.poll()
+
+    process = UnstoppableProcess()
+    real_save_launch_marker = control.save_launch_marker
+    save_calls = 0
+
+    def fail_first_marker_save(marker, launch_settings):
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            raise LaunchMarkerError("handoff storage failed")
+        return real_save_launch_marker(marker, launch_settings)
+
+    monkeypatch.setattr(control, "save_launch_marker", fail_first_marker_save)
+
+    try:
+        with pytest.raises(LaunchCleanupError) as exc_info:
+            control.launch_youtube_daily_process(
+                settings,
+                launcher=lambda *args, **kwargs: process,
+                working_directory=tmp_path,
+            )
+
+        assert "durable emergency marker" in str(exc_info.value)
+        markers = load_launch_cleanup_markers(settings)
+        assert len(markers) == 1
+        _, marker = markers[0]
+        assert marker.pid == child.pid
+        assert marker.creation_identity
+        assert marker.cleanup_failed is True
+        assert len(marker.token) == 32
+        assert datetime.fromisoformat(marker.timestamp).tzinfo is not None
+        marker_payload = json.loads(markers[0][0].read_text(encoding="utf-8"))
+        assert {
+            "pid",
+            "creation_identity",
+            "token",
+            "cleanup_failed",
+            "timestamp",
+        } <= marker_payload.keys()
+        assert calls == [
+            "terminate",
+            ("wait", 5),
+            "kill",
+            ("wait", 5),
+        ]
+
+        with pytest.raises(LaunchCleanupError, match="still active"):
+            control.launch_youtube_daily_process(
+                settings,
+                launcher=lambda *args, **kwargs: pytest.fail("must not launch"),
+                working_directory=tmp_path,
+            )
+
+        child.kill()
+        child.wait(timeout=5)
+        launched = control.launch_youtube_daily_process(
+            settings,
+            launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+            working_directory=tmp_path,
+        )
+
+        assert launched.launched is True
+        assert load_launch_cleanup_markers(settings) == ()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def test_cleanup_marker_persistence_failure_quarantines_exact_process(
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    class UnstoppableProcess:
+        pid = child.pid
+
+        def terminate(self):
+            raise OSError("terminate failed")
+
+        def wait(self, *, timeout):
+            raise subprocess.TimeoutExpired("youtube-daily", timeout)
+
+        def kill(self):
+            raise OSError("kill failed")
+
+        def poll(self):
+            return child.poll()
+
+    process = UnstoppableProcess()
+    real_save_launch_marker = control.save_launch_marker
+    save_calls = 0
+
+    def fail_first_marker_save(marker, launch_settings):
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            raise LaunchMarkerError("handoff storage failed")
+        return real_save_launch_marker(marker, launch_settings)
+
+    def fail_cleanup_marker_save(marker, launch_settings):
+        raise LaunchMarkerError("primary and fallback storage failed")
+
+    monkeypatch.setattr(control, "save_launch_marker", fail_first_marker_save)
+    monkeypatch.setattr(
+        control,
+        "save_launch_cleanup_marker",
+        fail_cleanup_marker_save,
+    )
+
+    try:
+        with pytest.raises(LaunchCleanupError, match="CRITICAL"):
+            control.launch_youtube_daily_process(
+                settings,
+                launcher=lambda *args, **kwargs: process,
+                working_directory=tmp_path,
+            )
+
+        assert control._QUARANTINED_PROCESSES
+        with pytest.raises(LaunchCleanupError, match="quarantined"):
+            control.launch_youtube_daily_process(
+                settings,
+                launcher=lambda *args, **kwargs: pytest.fail("must not launch"),
+                working_directory=tmp_path,
+            )
+
+        child.kill()
+        child.wait(timeout=5)
+        launched = control.launch_youtube_daily_process(
+            settings,
+            launcher=lambda *args, **kwargs: SimpleNamespace(pid=4321),
+            working_directory=tmp_path,
+        )
+
+        assert launched.launched is True
+        assert control._QUARANTINED_PROCESSES == {}
+    finally:
+        control._QUARANTINED_PROCESSES.clear()
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)

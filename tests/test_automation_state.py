@@ -9,6 +9,7 @@ from distillation_kol import config
 from distillation_kol.automation import (
     AutomationState,
     AutomationStateError,
+    InProgressRunRecord,
     MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistStateMismatchError,
     RunOutcome,
@@ -26,6 +27,20 @@ from distillation_kol.automation.state import (
     save_run_record,
     save_state,
 )
+
+
+def test_in_progress_run_record_preserves_old_five_positional_arguments():
+    record = InProgressRunRecord(
+        "run-1",
+        "2026-08-18T02:00:00+00:00",
+        "https://www.youtube.com/playlist?list=PLexample",
+        "in_progress",
+        1,
+    )
+
+    assert record.status == "in_progress"
+    assert record.version == 1
+    assert record.pid is None
 
 
 def _settings(tmp_path, *, playlist_url=None):

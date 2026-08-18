@@ -9,11 +9,16 @@ import pytest
 from distillation_kol import config
 from distillation_kol.automation import launch_handoff
 from distillation_kol.automation.launch_handoff import (
+    LaunchCleanupMarker,
     LaunchMarker,
     LaunchMarkerError,
+    launch_cleanup_fallback_path,
+    launch_cleanup_marker_path,
     launch_marker_path,
+    load_launch_cleanup_markers,
     load_launch_marker,
     remove_launch_marker,
+    save_launch_cleanup_marker,
     save_launch_marker,
 )
 
@@ -33,6 +38,66 @@ def _marker(tmp_path: Path) -> LaunchMarker:
         expected_command=("distillation_kol.cli", "automate", "youtube-daily"),
         expected_db=str((tmp_path / "dkol.db").resolve()),
     )
+
+
+def test_launch_marker_preserves_old_five_positional_arguments(tmp_path):
+    marker = LaunchMarker(
+        "a" * 32,
+        os.getpid(),
+        datetime.now(timezone.utc).isoformat(),
+        ("distillation_kol.cli", "automate", "youtube-daily"),
+        str((tmp_path / "dkol.db").resolve()),
+    )
+
+    assert marker.version == launch_handoff.LAUNCH_MARKER_VERSION
+    assert marker.child_creation_identity is None
+
+
+def test_cleanup_marker_falls_back_to_secure_user_temp_storage(
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    fallback_path = tmp_path / "user-temp" / ".youtube-daily-cleanup-failed.json"
+    marker = LaunchCleanupMarker(
+        pid=os.getpid(),
+        creation_identity="creation-1",
+        token="b" * 32,
+        cleanup_failed=True,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+    )
+    primary_path = launch_cleanup_marker_path(settings)
+    real_atomic_write = launch_handoff._atomic_write_json
+
+    def fail_primary(path, data, **kwargs):
+        if path == primary_path:
+            raise LaunchMarkerError("primary unavailable")
+        return real_atomic_write(path, data, **kwargs)
+
+    monkeypatch.setattr(
+        launch_handoff,
+        "launch_cleanup_fallback_path",
+        lambda value: fallback_path,
+    )
+    monkeypatch.setattr(launch_handoff, "_atomic_write_json", fail_primary)
+
+    saved_path = save_launch_cleanup_marker(marker, settings)
+
+    assert saved_path == fallback_path
+    assert not primary_path.exists()
+    assert load_launch_cleanup_markers(settings) == ((fallback_path, marker),)
+
+
+def test_cleanup_marker_default_fallback_is_root_specific_user_temp(tmp_path):
+    first = _settings(tmp_path / "first")
+    second = _settings(tmp_path / "second")
+
+    first_path = launch_cleanup_fallback_path(first)
+    second_path = launch_cleanup_fallback_path(second)
+
+    assert first_path != second_path
+    assert first_path.name == launch_handoff.LAUNCH_CLEANUP_MARKER_NAME
+    assert second_path.name == launch_handoff.LAUNCH_CLEANUP_MARKER_NAME
 
 
 def test_save_normalizes_parent_mkdir_oserror(tmp_path, monkeypatch):

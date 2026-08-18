@@ -250,9 +250,9 @@ class InProgressRunRecord:
     run_id: str
     started_at: str
     playlist_url: str
-    pid: int | None = None
     status: str = "in_progress"
     version: int = RUN_MARKER_VERSION
+    pid: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
