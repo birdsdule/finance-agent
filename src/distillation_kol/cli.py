@@ -261,6 +261,25 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def cmd_automate_youtube_daily(args: argparse.Namespace) -> int:
+    """Run the approved daily YouTube coordinator once for Task Scheduler."""
+    from .automation import RunOutcome, RunStatus, run_youtube_daily
+
+    try:
+        result = run_youtube_daily()
+        print(f"youtube-daily: {result.outcome}")
+        nonretryable_failure = (
+            result.status == RunStatus.FAILURE and not result.retryable
+        )
+    except Exception:
+        print("youtube-daily: unexpected failure", file=sys.stderr)
+        return 1
+
+    if result.outcome == RunOutcome.CONFIGURATION_ERROR or nonretryable_failure:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dkol", description="distillation KOL")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -332,6 +351,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--kol", default="yt_blogger")
     sp.add_argument("--top", type=int, default=10, help="number of individual-stock tabs")
     sp.set_defaults(func=cmd_dashboard)
+
+    sp = sub.add_parser("automate", help="run automation actions")
+    automate = sp.add_subparsers(dest="automation_cmd", required=True)
+    automate.add_parser(
+        "youtube-daily",
+        help="run one daily YouTube automation cycle",
+    ).set_defaults(func=cmd_automate_youtube_daily)
 
     return p
 

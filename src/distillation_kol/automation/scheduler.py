@@ -6,10 +6,8 @@ import ctypes
 import json
 import ntpath
 import os
-import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -22,7 +20,8 @@ from .. import config
 TASK_NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TASK_ACTION_ARGUMENTS = "-m distillation_kol.cli automate youtube-daily"
 TASK_EXECUTION_TIME_LIMIT = "PT2H"
-_STATUS_TASK_NAME_ENV = "DKOL_SCHEDULER_TASK_NAME"
+SCHEDULER_COMMAND_TIMEOUT_SECONDS = 60
+_TASK_NAME_ENV = "DKOL_SCHEDULER_TASK_NAME"
 _MAX_COMMAND_OUTPUT = 4_000
 
 Runner = Callable[..., Any]
@@ -155,36 +154,40 @@ def install_scheduled_task(
         user_sid=_current_user_sid(),
     )
 
-    with _secure_task_xml(xml_text) as xml_path:
-        try:
-            result = _invoke(
-                runner,
-                [
-                    _windows_tool("schtasks.exe"),
-                    "/Create",
-                    "/TN",
-                    resolved.scheduler_task_name,
-                    "/XML",
-                    str(xml_path),
-                    "/F",
-                ],
-            )
-        except SchedulerError as exc:
-            raise SchedulerError(
-                "Task registration failed because schtasks could not be started. "
-                "Run from an interactive Windows user session and verify Task "
-                "Scheduler availability; this tool does not request elevation. "
-                f"{exc}"
-            ) from exc
-        if result.returncode != 0:
-            raise SchedulerError(
-                "Task registration failed. Run from an interactive Windows user "
-                "session and verify Task Scheduler permissions; this tool does not "
-                "request elevation.",
-                returncode=result.returncode,
-                stdout=result.stdout,
-                stderr=result.stderr,
-            )
+    environment = os.environ.copy()
+    environment[_TASK_NAME_ENV] = resolved.scheduler_task_name
+    try:
+        result = _invoke(
+            runner,
+            [
+                _windows_powershell(),
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _REGISTER_POWERSHELL,
+            ],
+            input_text=xml_text,
+            env=environment,
+        )
+    except SchedulerError as exc:
+        raise SchedulerError(
+            "Task registration command could not complete. Run from an interactive "
+            "Windows user session and verify Task Scheduler availability; this tool "
+            f"does not request elevation. {exc}",
+            returncode=exc.returncode,
+            stdout=exc.stdout,
+            stderr=exc.stderr,
+        ) from exc
+    if result.returncode != 0:
+        raise SchedulerError(
+            "Task registration failed. Run from an interactive Windows user "
+            "session and verify Task Scheduler permissions; this tool does not "
+            "request elevation.",
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
 
 
 def uninstall_scheduled_task(
@@ -236,7 +239,7 @@ def get_scheduled_task_status(
     _require_windows()
     resolved = config.load_automation_settings() if settings is None else settings
     environment = os.environ.copy()
-    environment[_STATUS_TASK_NAME_ENV] = resolved.scheduler_task_name
+    environment[_TASK_NAME_ENV] = resolved.scheduler_task_name
     result = _invoke(
         runner,
         [
@@ -306,7 +309,8 @@ def _next_start_boundary(
     if current.tzinfo is not None:
         current = current.astimezone().replace(tzinfo=None)
     boundary = datetime.combine(current.date(), settings.daily_start)
-    if current > boundary:
+    end_boundary = datetime.combine(current.date(), settings.daily_end)
+    if current > end_boundary:
         boundary += timedelta(days=1)
     return boundary
 
@@ -443,57 +447,41 @@ def _current_user_sid() -> str:
         kernel32.CloseHandle(token)
 
 
-class _SecureTaskXml:
-    def __init__(self, xml_text: str) -> None:
-        self.xml_text = xml_text
-        self.path: Path | None = None
-
-    def __enter__(self) -> Path:
-        temporary = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            prefix="distillation-kol-task-",
-            suffix=".xml",
-            delete=False,
-        )
-        self.path = Path(temporary.name)
-        try:
-            os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
-            with temporary:
-                temporary.write(self.xml_text)
-        except BaseException:
-            temporary.close()
-            self.path.unlink(missing_ok=True)
-            raise
-        return self.path
-
-    def __exit__(self, exc_type, exc, traceback) -> bool:
-        if self.path is not None:
-            self.path.unlink(missing_ok=True)
-        return False
-
-
-def _secure_task_xml(xml_text: str) -> _SecureTaskXml:
-    return _SecureTaskXml(xml_text)
-
-
 def _invoke(
     runner: Runner,
     args: list[str],
     *,
+    input_text: str | None = None,
     env: dict[str, str] | None = None,
+    timeout: float = SCHEDULER_COMMAND_TIMEOUT_SECONDS,
 ) -> Any:
     kwargs: dict[str, object] = {
         "capture_output": True,
         "text": True,
         "check": False,
+        "timeout": timeout,
     }
+    if input_text is not None:
+        kwargs["input"] = input_text
+        kwargs["encoding"] = "utf-8"
     if env is not None:
         kwargs["env"] = env
     try:
         return runner(args, **kwargs)
-    except OSError as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise SchedulerError(
+            f"Task Scheduler command timed out after {timeout:g} seconds.",
+            stdout=exc.stdout,
+            stderr=exc.stderr,
+        ) from exc
+    except subprocess.SubprocessError as exc:
+        raise SchedulerError(
+            f"Task Scheduler command process failed: {exc}",
+            returncode=getattr(exc, "returncode", None),
+            stdout=getattr(exc, "stdout", getattr(exc, "output", "")),
+            stderr=getattr(exc, "stderr", ""),
+        ) from exc
+    except (OSError, ValueError) as exc:
         raise SchedulerError(
             f"Task Scheduler command could not be started: {exc}"
         ) from exc
@@ -582,6 +570,47 @@ def _windows_powershell() -> str:
         "v1.0",
         "powershell.exe",
     )
+
+
+_REGISTER_POWERSHELL = r"""
+$ErrorActionPreference = "Stop"
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+$reader = [System.IO.StreamReader]::new(
+    [Console]::OpenStandardInput(),
+    $utf8
+)
+try {
+    $xml = $reader.ReadToEnd()
+} finally {
+    $reader.Dispose()
+}
+if ([string]::IsNullOrWhiteSpace($xml)) {
+    throw "Scheduled task XML input is empty."
+}
+$configuredName = $env:DKOL_SCHEDULER_TASK_NAME
+if ([string]::IsNullOrWhiteSpace($configuredName)) {
+    throw "Scheduled task name is empty."
+}
+$separator = $configuredName.LastIndexOf("\")
+if ($separator -lt 0) {
+    $taskPath = "\"
+    $taskName = $configuredName
+} else {
+    $taskPath = $configuredName.Substring(0, $separator + 1)
+    $taskName = $configuredName.Substring($separator + 1)
+    if (-not $taskPath.StartsWith("\")) { $taskPath = "\" + $taskPath }
+}
+if ([string]::IsNullOrWhiteSpace($taskName)) {
+    throw "Scheduled task name is empty."
+}
+Register-ScheduledTask `
+    -TaskName $taskName `
+    -TaskPath $taskPath `
+    -Xml $xml `
+    -Force | Out-Null
+""".strip()
 
 
 _STATUS_POWERSHELL = r"""

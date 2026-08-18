@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -68,7 +69,10 @@ def test_task_xml_uses_v14_namespace_and_includes_final_daily_opportunity(tmp_pa
     [
         (datetime(2026, 8, 18, 9, 59, 59), "2026-08-18T10:00:00"),
         (datetime(2026, 8, 18, 10, 0), "2026-08-18T10:00:00"),
-        (datetime(2026, 8, 18, 10, 0, 1), "2026-08-19T10:00:00"),
+        (datetime(2026, 8, 18, 10, 0, 1), "2026-08-18T10:00:00"),
+        (datetime(2026, 8, 18, 13, 59), "2026-08-18T10:00:00"),
+        (datetime(2026, 8, 18, 14, 0), "2026-08-18T10:00:00"),
+        (datetime(2026, 8, 18, 14, 0, 1), "2026-08-19T10:00:00"),
         (datetime(2026, 8, 18, 15, 0), "2026-08-19T10:00:00"),
     ],
 )
@@ -195,25 +199,19 @@ def test_generate_task_xml_loads_automation_settings_lazily(tmp_path, monkeypatc
     assert calls == [True]
 
 
-def test_install_registers_xml_noninteractively_and_always_removes_temp_file(
+def test_install_registers_xml_from_stdin_with_safe_task_name(
     tmp_path,
     monkeypatch,
 ):
-    settings = _settings(tmp_path, scheduler_task_name="Daily & KOL")
+    task_name = "Daily '; throw 'injected' # & KOL"
+    settings = _settings(tmp_path, scheduler_task_name=task_name)
     calls = []
-    captured_xml = []
-    captured_path = None
 
     monkeypatch.setattr(scheduler.sys, "platform", "win32")
     monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
 
     def runner(args, **kwargs):
-        nonlocal captured_path
         calls.append((args, kwargs))
-        xml_path = Path(args[args.index("/XML") + 1])
-        captured_path = xml_path
-        assert xml_path.exists()
-        captured_xml.append(xml_path.read_text(encoding="utf-8"))
         return _completed(stdout="SUCCESS")
 
     scheduler.install_scheduled_task(
@@ -222,35 +220,36 @@ def test_install_registers_xml_noninteractively_and_always_removes_temp_file(
         runner=runner,
     )
 
-    assert captured_path is not None
-    assert not captured_path.exists()
     assert len(calls) == 1
     args, kwargs = calls[0]
-    assert Path(args[0]).name.casefold() == "schtasks.exe"
-    assert args[1:] == [
-        "/Create",
-        "/TN",
-        settings.scheduler_task_name,
-        "/XML",
-        str(captured_path),
-        "/F",
-    ]
+    assert Path(args[0]).name.casefold() == "powershell.exe"
+    assert "-NoProfile" in args
+    assert "-NonInteractive" in args
+    assert "Register-ScheduledTask" in args[-1]
+    assert all(task_name not in argument for argument in args)
     assert kwargs["capture_output"] is True
     assert kwargs["text"] is True
     assert kwargs["check"] is False
-    assert "Daily &amp; KOL" in captured_xml[0]
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["env"]["DKOL_SCHEDULER_TASK_NAME"] == task_name
+    assert kwargs["timeout"] > 0
+    assert "Daily '; throw 'injected' # &amp; KOL" in kwargs["input"]
+    root = _parse(kwargs["input"])
+    assert (
+        _find_text(root, "task:Actions/task:Exec/task:Arguments")
+        == "-m distillation_kol.cli automate youtube-daily"
+    )
+    assert list(tmp_path.rglob("*.xml")) == []
 
 
-def test_install_failure_removes_temp_and_reports_safe_output(tmp_path, monkeypatch):
+def test_install_failure_reports_safe_output(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
-    captured_path = None
 
     monkeypatch.setattr(scheduler.sys, "platform", "win32")
     monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
 
     def runner(args, **kwargs):
-        nonlocal captured_path
-        captured_path = Path(args[args.index("/XML") + 1])
+        assert kwargs["input"].startswith('<?xml version="1.0"')
         return _completed(
             returncode=5,
             stdout="registration denied\x00",
@@ -260,31 +259,44 @@ def test_install_failure_removes_temp_and_reports_safe_output(tmp_path, monkeypa
     with pytest.raises(scheduler.SchedulerError) as exc_info:
         scheduler.install_scheduled_task(settings, runner=runner)
 
-    assert captured_path is not None
-    assert not captured_path.exists()
     assert exc_info.value.stdout == "registration denied?"
     assert exc_info.value.stderr == "access denied"
     assert "does not request elevation" in str(exc_info.value)
     assert "interactive Windows user session" in str(exc_info.value)
 
 
-def test_install_runner_exception_removes_temp_file(tmp_path, monkeypatch):
+def test_install_runner_process_failure_is_scheduler_error(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
-    captured_path = None
 
     monkeypatch.setattr(scheduler.sys, "platform", "win32")
     monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
 
     def runner(args, **kwargs):
-        nonlocal captured_path
-        captured_path = Path(args[args.index("/XML") + 1])
         raise OSError("scheduler unavailable")
 
     with pytest.raises(scheduler.SchedulerError, match="could not be started"):
         scheduler.install_scheduled_task(settings, runner=runner)
 
-    assert captured_path is not None
-    assert not captured_path.exists()
+
+def test_install_runner_timeout_is_scheduler_error(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    monkeypatch.setattr(scheduler.sys, "platform", "win32")
+    monkeypatch.setattr(scheduler, "_current_user_sid", lambda: USER_SID)
+
+    def runner(args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            args,
+            kwargs["timeout"],
+            output="partial output",
+            stderr="registration hung",
+        )
+
+    with pytest.raises(scheduler.SchedulerError, match="timed out") as exc_info:
+        scheduler.install_scheduled_task(settings, runner=runner)
+
+    assert exc_info.value.stdout == "partial output"
+    assert exc_info.value.stderr == "registration hung"
 
 
 def test_uninstall_missing_task_is_idempotent(tmp_path, monkeypatch):
