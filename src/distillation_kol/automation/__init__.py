@@ -43,10 +43,25 @@ from .state import (  # noqa: E402
     StateStore,
     VideoRecord,
 )
+from .downloader import (  # noqa: E402
+    DownloaderConfigError,
+    DownloaderError,
+    DownloaderErrorCategory,
+    DownloaderRetryableError,
+    EdgeDownloader,
+    ExtensionInstallation,
+    download_video,
+)
 
 __all__ = [
     "AutomationState",
     "AutomationStateError",
+    "DownloaderConfigError",
+    "DownloaderError",
+    "DownloaderErrorCategory",
+    "DownloaderRetryableError",
+    "EdgeDownloader",
+    "ExtensionInstallation",
     "PlaylistVideo",
     "PlaylistStateMismatchError",
     "RunOutcome",
@@ -56,4 +71,5 @@ __all__ = [
     "StateStore",
     "VideoRecord",
     "VideoStatus",
+    "download_video",
 ]

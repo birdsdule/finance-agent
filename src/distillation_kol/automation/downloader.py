@@ -1,0 +1,1176 @@
+"""Microsoft Edge extension-backed video downloads for daily automation."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+
+from .. import config
+from . import PlaylistVideo
+
+YTDL_BUTTON_SELECTOR = "#ytdl_btn"
+ITAG_18_SELECTOR = "#ytdl_link_18"
+ITAG_22_SELECTOR = "#ytdl_link_22"
+DEFAULT_MINIMUM_DOWNLOAD_BYTES = 1024 * 1024
+DEFAULT_DIAGNOSTIC_TEXT_CHARS = 16_384
+DOWNLOAD_POLL_INTERVAL_SECONDS = 1.0
+
+_EDGE_RELATIVE_PATH = Path("Microsoft") / "Edge" / "Application" / "msedge.exe"
+_EXTENSION_VERSION_PATTERN = re.compile(
+    r"(?P<version>\d+(?:\.\d+){0,3})(?:_(?P<revision>\d+))?"
+)
+_WINDOWS_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{number}" for number in range(1, 10)),
+    *(f"LPT{number}" for number in range(1, 10)),
+}
+_SENSITIVE_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b(api[_-]?key|authorization|cookie|sig|signature|token)"
+    r"\s*[:=]\s*[^,\s;&]+"
+)
+_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_URL_PATTERN = re.compile(r"https?://[^\s<>'\"]+")
+
+
+class DownloaderErrorCategory(StrEnum):
+    RETRYABLE = "retryable"
+    CONFIGURATION = "configuration"
+
+
+class DownloaderError(RuntimeError):
+    """A categorized failure from Edge discovery or a video download."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        category: DownloaderErrorCategory,
+    ) -> None:
+        self.code = code
+        self.category = category
+        self.retryable = category == DownloaderErrorCategory.RETRYABLE
+        super().__init__(message)
+
+
+class DownloaderConfigError(DownloaderError):
+    """A local installation or setting requires user action."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(
+            code,
+            message,
+            category=DownloaderErrorCategory.CONFIGURATION,
+        )
+
+
+class DownloaderRetryableError(DownloaderError):
+    """A transient page or download failure may succeed on a later run."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(
+            code,
+            message,
+            category=DownloaderErrorCategory.RETRYABLE,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionInstallation:
+    path: Path
+    version: str
+    manifest: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class FileSnapshot:
+    size: int
+    modified_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadDiagnostic:
+    screenshot_path: Path | None
+    text_path: Path
+
+
+def locate_edge_executable(
+    *,
+    environ: Mapping[str, str] | None = None,
+    registry_reader: Callable[[], Iterable[str | Path]] | None = None,
+) -> Path:
+    """Locate stable Microsoft Edge without relying on a Playwright browser download."""
+    environment = os.environ if environ is None else environ
+    roots = [
+        _environment_path(environment, "ProgramFiles(x86)"),
+        _environment_path(environment, "ProgramFiles"),
+        _environment_path(environment, "ProgramW6432"),
+    ]
+    candidates = [
+        root / _EDGE_RELATIVE_PATH
+        for root in roots
+        if root is not None
+    ]
+    read_registry = _registered_edge_paths if registry_reader is None else registry_reader
+    with suppress(OSError, RuntimeError):
+        candidates.extend(
+            path
+            for value in read_registry()
+            if (path := _path_from_registry_value(value)) is not None
+        )
+    local_app_data = _environment_path(environment, "LOCALAPPDATA")
+    if local_app_data is not None:
+        candidates.append(local_app_data / _EDGE_RELATIVE_PATH)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        identity = os.path.normcase(str(candidate))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if candidate.is_file():
+            return candidate
+
+    searched = ", ".join(str(path) for path in candidates) or "standard install paths"
+    raise DownloaderConfigError(
+        "edge_not_found",
+        "Microsoft Edge (msedge.exe) was not found. Install the stable system Edge "
+        f"browser or repair its App Paths registration. Searched: {searched}",
+    )
+
+
+def locate_edge_extension(
+    extension_id: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extension_root: str | Path | None = None,
+) -> ExtensionInstallation:
+    """Locate and validate the highest installed version of the Edge extension."""
+    environment = os.environ if environ is None else environ
+    root = (
+        _default_extension_root(extension_id, environment)
+        if extension_root is None
+        else Path(extension_root)
+    )
+    if root.name.lower() != extension_id.lower() and (root / extension_id).is_dir():
+        root = root / extension_id
+    if not root.exists():
+        raise DownloaderConfigError(
+            "extension_not_found",
+            "The Video downloader Edge extension is not installed in the Default profile. "
+            f"Expected {root}. Reinstall or enable extension {extension_id}.",
+        )
+    if root.name.lower() != extension_id.lower():
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            "The configured Video downloader extension path is not under its expected "
+            f"ID directory {extension_id!r}: {root}",
+        )
+    if not root.is_dir():
+        raise DownloaderConfigError(
+            "extension_not_found",
+            "The Video downloader Edge extension is not installed in the Default profile. "
+            f"Expected {root}. Reinstall or enable extension {extension_id}.",
+        )
+
+    version_directories: list[tuple[tuple[int, ...], Path]] = []
+    try:
+        children = list(root.iterdir())
+    except OSError as exc:
+        raise DownloaderConfigError(
+            "extension_not_found",
+            f"Cannot inspect the Video downloader extension directory {root}: {exc}",
+        ) from exc
+    for child in children:
+        if not child.is_dir():
+            continue
+        version_key = _extension_directory_version_key(child.name)
+        if version_key is not None:
+            version_directories.append((version_key, child))
+    if not version_directories:
+        raise DownloaderConfigError(
+            "extension_not_found",
+            "No installed version directory was found for the Video downloader extension "
+            f"under {root}. Reinstall extension {extension_id}.",
+        )
+
+    _, selected = max(version_directories, key=lambda item: item[0])
+    manifest = _read_extension_manifest(selected)
+    version = manifest.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            f"The extension manifest at {selected} has no valid version.",
+        )
+    expected_prefix = f"{version}_"
+    if selected.name != version and not selected.name.startswith(expected_prefix):
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            "The extension manifest version does not match its installed version directory: "
+            f"manifest {version!r}, directory {selected.name!r}.",
+        )
+    _validate_extension_manifest(selected, manifest)
+    return ExtensionInstallation(
+        path=selected,
+        version=version,
+        manifest=manifest,
+    )
+
+
+def sanitize_windows_title(title: str, *, max_length: int = 100) -> str:
+    """Return a safe Windows filename component while preserving readable Unicode."""
+    if max_length <= 0:
+        raise ValueError("maximum title length must be positive")
+    sanitized = _WINDOWS_INVALID_CHARS.sub("", title)
+    sanitized = re.sub(r"\s+", " ", sanitized).strip(" .")
+    sanitized = sanitized[:max_length].rstrip(" .")
+    if not sanitized:
+        sanitized = "video"
+    if sanitized.upper() in _WINDOWS_RESERVED_NAMES:
+        sanitized = f"_{sanitized}"
+    return sanitized
+
+
+def find_existing_download(
+    download_dir: str | Path,
+    video_id: str,
+    *,
+    minimum_file_size: int = DEFAULT_MINIMUM_DOWNLOAD_BYTES,
+) -> Path | None:
+    """Find a reusable complete MP4 for a video ID."""
+    directory = Path(download_dir)
+    if not directory.is_dir():
+        return None
+    prefix = f"{video_id}_"
+    try:
+        candidates = sorted(directory.iterdir(), key=lambda path: path.name.casefold())
+    except OSError:
+        return None
+    for candidate in candidates:
+        if (
+            not candidate.is_file()
+            or not candidate.name.startswith(prefix)
+            or candidate.suffix.casefold() != ".mp4"
+            or _has_incomplete_companion(candidate)
+        ):
+            continue
+        with suppress(OSError):
+            if candidate.stat().st_size > minimum_file_size:
+                return candidate
+    return None
+
+
+def snapshot_download_directory(
+    download_dir: str | Path,
+) -> dict[Path, FileSnapshot]:
+    """Capture file size and modification time before a download click."""
+    directory = Path(download_dir)
+    snapshots: dict[Path, FileSnapshot] = {}
+    if not directory.is_dir():
+        return snapshots
+    with suppress(OSError):
+        for path in directory.iterdir():
+            try:
+                if not path.is_file():
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue
+            snapshots[path] = FileSnapshot(
+                size=stat.st_size,
+                modified_ns=stat.st_mtime_ns,
+            )
+    return snapshots
+
+
+def poll_for_completed_download(
+    download_dir: str | Path,
+    before: Mapping[Path, FileSnapshot],
+    *,
+    minimum_file_size: int = DEFAULT_MINIMUM_DOWNLOAD_BYTES,
+    stable_seconds: float = 10,
+    timeout_seconds: float = 30 * 60,
+    poll_interval_seconds: float = DOWNLOAD_POLL_INTERVAL_SECONDS,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    preferred_names: Callable[[], Iterable[str]] | None = None,
+) -> Path:
+    """Wait for a newly created or changed download to become safely complete."""
+    if minimum_file_size < 0:
+        raise ValueError("minimum file size must not be negative")
+    if stable_seconds <= 0 or timeout_seconds <= 0 or poll_interval_seconds <= 0:
+        raise ValueError("download polling durations must be positive")
+
+    directory = Path(download_dir)
+    deadline = monotonic() + timeout_seconds
+    stable: dict[Path, tuple[int, float]] = {}
+    while True:
+        now = monotonic()
+        current = snapshot_download_directory(directory)
+        changed = [
+            (path, stamp)
+            for path, stamp in current.items()
+            if _is_download_candidate(path)
+            and (path not in before or before[path] != stamp)
+        ]
+        preferred = {
+            name.casefold()
+            for name in (preferred_names() if preferred_names is not None else ())
+        }
+        changed.sort(
+            key=lambda item: (
+                item[0].name.casefold() not in preferred,
+                -item[1].modified_ns,
+                item[0].name.casefold(),
+            )
+        )
+        qualifying_paths: set[Path] = set()
+        for path, stamp in changed:
+            if stamp.size <= minimum_file_size or _has_incomplete_companion(path):
+                stable.pop(path, None)
+                continue
+            qualifying_paths.add(path)
+            previous = stable.get(path)
+            if previous is None or previous[0] != stamp.size:
+                stable[path] = (stamp.size, now)
+                continue
+            if now - previous[1] >= stable_seconds:
+                return path
+        for path in tuple(stable):
+            if path not in qualifying_paths:
+                stable.pop(path, None)
+
+        if now >= deadline:
+            break
+        sleep(min(poll_interval_seconds, max(deadline - now, 0.0)))
+
+    raise DownloaderRetryableError(
+        "download_timeout",
+        "The video download did not become complete before the configured timeout. "
+        "Only files created or changed after the format click are accepted; incomplete "
+        "(.crdownload), unstable, or undersized files were left for diagnostics.",
+    )
+
+
+def select_download_format(page: Any, *, timeout_ms: int) -> tuple[str, Any]:
+    """Return the preferred progressive MP4 link, falling back from itag 18 to 22."""
+    combined_selector = f"{ITAG_18_SELECTOR}, {ITAG_22_SELECTOR}"
+    with suppress(Exception):
+        page.wait_for_selector(
+            combined_selector,
+            state="attached",
+            timeout=timeout_ms,
+        )
+    for selector in (ITAG_18_SELECTOR, ITAG_22_SELECTOR):
+        link = _query_selector(page, selector)
+        if link is not None:
+            return selector, link
+    raise DownloaderRetryableError(
+        "format_unavailable",
+        "The Video downloader extension did not offer progressive MP4/AAC itag 18 "
+        "or fallback itag 22. Verify the extension still supports these YouTube formats.",
+    )
+
+
+def write_download_diagnostic(
+    page: Any | None,
+    *,
+    diagnostics_dir: str | Path,
+    video_id: str,
+    error: BaseException,
+    edge_version: str,
+    extension_version: str,
+    max_text_chars: int = DEFAULT_DIAGNOSTIC_TEXT_CHARS,
+    now: datetime | None = None,
+) -> DownloadDiagnostic:
+    """Save a bounded, redacted page diagnostic without persisting full HTML."""
+    if max_text_chars <= 0:
+        raise ValueError("maximum diagnostic text length must be positive")
+    timestamp = (datetime.now(timezone.utc) if now is None else now).astimezone(timezone.utc)
+    stamp = timestamp.strftime("%Y%m%dT%H%M%S%fZ")
+    safe_video_id = re.sub(r"[^A-Za-z0-9_-]", "_", video_id)[:64] or "unknown"
+    directory = Path(diagnostics_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    base = directory / f"{stamp}_{safe_video_id}_download"
+    screenshot_path = base.with_suffix(".png")
+    saved_screenshot: Path | None = None
+    screenshot_error = ""
+    if page is not None:
+        try:
+            page.screenshot(
+                path=str(screenshot_path),
+                full_page=False,
+                timeout=10_000,
+            )
+            saved_screenshot = screenshot_path
+        except Exception as exc:
+            screenshot_error = f"\nScreenshot error: {type(exc).__name__}: {exc}"
+
+    current_url = _safe_page_url(page)
+    body_text = _bounded_page_text(page, max_text_chars)
+    details = (
+        f"Timestamp: {timestamp.isoformat()}\n"
+        f"Video ID: {safe_video_id}\n"
+        f"Edge version: {edge_version or 'unknown'}\n"
+        f"Extension version: {extension_version or 'unknown'}\n"
+        f"Current URL: {current_url}\n"
+        f"Error: {type(error).__name__}: {error}"
+        f"{screenshot_error}\n"
+        "Visible page text excerpt:\n"
+        f"{body_text}"
+    )
+    redacted = _redact_sensitive_text(details)[:max_text_chars]
+    text_path = base.with_suffix(".txt")
+    text_path.write_text(redacted, encoding="utf-8")
+    return DownloadDiagnostic(
+        screenshot_path=saved_screenshot,
+        text_path=text_path,
+    )
+
+
+class EdgeDownloader:
+    """Context-managed persistent Edge instance for one or more video downloads."""
+
+    def __init__(
+        self,
+        settings: config.AutomationSettings | None = None,
+        *,
+        download_dir: str | Path | None = None,
+        minimum_file_size: int = DEFAULT_MINIMUM_DOWNLOAD_BYTES,
+        edge_path: str | Path | None = None,
+        extension: ExtensionInstallation | None = None,
+        environ: Mapping[str, str] | None = None,
+        playwright_factory: Callable[[], Any] | None = None,
+        context_factory: Callable[..., Any] | None = None,
+        page_factory: Callable[[Any], Any] | None = None,
+        edge_version_reader: Callable[[Path], str] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.settings = (
+            config.load_automation_settings() if settings is None else settings
+        )
+        self.download_dir = (
+            _configured_import_directory()
+            if download_dir is None
+            else Path(download_dir).expanduser().resolve()
+        )
+        if minimum_file_size < 0:
+            raise ValueError("minimum file size must not be negative")
+        self.minimum_file_size = minimum_file_size
+        self.edge_path = Path(edge_path) if edge_path is not None else None
+        self.extension = extension
+        self.environ = os.environ if environ is None else environ
+        self._playwright_factory = playwright_factory or _sync_playwright_factory
+        self._context_factory = context_factory
+        self._page_factory = page_factory or (lambda context: context.new_page())
+        self._edge_version_reader = edge_version_reader or read_edge_version
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._playwright_manager: Any | None = None
+        self._playwright: Any | None = None
+        self.context: Any | None = None
+        self.edge_version = "unknown"
+
+    def __enter__(self) -> EdgeDownloader:
+        if self.context is not None:
+            raise RuntimeError("EdgeDownloader is already running")
+        _ensure_profile_isolated(
+            self.settings.edge_profile_dir,
+            None,
+            self.environ,
+        )
+        self.edge_path = self.edge_path or locate_edge_executable(environ=self.environ)
+        self.extension = self.extension or locate_edge_extension(
+            self.settings.edge_extension_id,
+            environ=self.environ,
+        )
+        _ensure_profile_isolated(
+            self.settings.edge_profile_dir,
+            self.extension.path,
+            self.environ,
+        )
+        try:
+            self.settings.edge_profile_dir.mkdir(parents=True, exist_ok=True)
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            self.settings.diagnostics_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DownloaderConfigError(
+                "automation_directory_unavailable",
+                "Cannot create the isolated Edge profile, download, or diagnostics "
+                f"directory: {exc}",
+            ) from exc
+        with suppress(Exception):
+            self.edge_version = self._edge_version_reader(self.edge_path)
+
+        launch_options = {
+            "user_data_dir": str(self.settings.edge_profile_dir),
+            "headless": False,
+            "executable_path": str(self.edge_path),
+            "args": [
+                f"--disable-extensions-except={self.extension.path}",
+                f"--load-extension={self.extension.path}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-default-apps",
+            ],
+            "accept_downloads": True,
+            "downloads_path": str(self.download_dir),
+        }
+        try:
+            self._playwright_manager = self._playwright_factory()
+            self._playwright = self._playwright_manager.start()
+            launcher = self._context_factory
+            if launcher is None:
+                launcher = self._playwright.chromium.launch_persistent_context
+            self.context = launcher(**launch_options)
+        except DownloaderError:
+            self._stop_playwright()
+            raise
+        except Exception as exc:
+            self._stop_playwright()
+            raise DownloaderConfigError(
+                "browser_start_failed",
+                "Microsoft Edge could not start with the isolated automation profile "
+                "and Video downloader extension. Close any Edge process using that "
+                f"profile and verify the extension remains compatible: {exc}",
+            ) from exc
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: Any,
+    ) -> bool:
+        close_error: Exception | None = None
+        if self.context is not None:
+            try:
+                self.context.close()
+            except Exception as caught:
+                close_error = caught
+            finally:
+                self.context = None
+        self._stop_playwright()
+        if close_error is not None and exc_type is None:
+            raise DownloaderRetryableError(
+                "browser_close_failed",
+                f"The automation Edge context could not close cleanly: {close_error}",
+            ) from close_error
+        return False
+
+    def download(self, video: PlaylistVideo) -> Path:
+        """Download one playlist video and return only a complete, finalized MP4."""
+        existing = find_existing_download(
+            self.download_dir,
+            video.video_id,
+            minimum_file_size=self.minimum_file_size,
+        )
+        if existing is not None:
+            return existing
+        if self.context is None or self.extension is None:
+            raise RuntimeError("EdgeDownloader must be entered before downloading")
+
+        page: Any | None = None
+        try:
+            page = self._page_factory(self.context)
+            downloaded = self._download_from_page(page, video)
+            return _atomic_finalize_download(
+                downloaded,
+                self.download_dir,
+                video,
+                minimum_file_size=self.minimum_file_size,
+            )
+        except DownloaderError as exc:
+            self._write_failure_diagnostic(page, video, exc)
+            raise
+        except Exception as exc:
+            failure = DownloaderRetryableError(
+                "download_failed",
+                f"Video {video.video_id} could not be downloaded: {exc}",
+            )
+            self._write_failure_diagnostic(page, video, failure)
+            raise failure from exc
+        finally:
+            if page is not None:
+                with suppress(Exception):
+                    page.close()
+
+    def _download_from_page(self, page: Any, video: PlaylistVideo) -> Path:
+        watch_url = f"https://www.youtube.com/watch?v={video.video_id}"
+        try:
+            page.goto(
+                watch_url,
+                wait_until="domcontentloaded",
+                timeout=self.settings.page_wait_seconds * 1000,
+            )
+        except Exception as exc:
+            raise DownloaderRetryableError(
+                "page_navigation_failed",
+                f"YouTube watch page navigation failed for {video.video_id}: {exc}",
+            ) from exc
+        try:
+            button = page.wait_for_selector(
+                YTDL_BUTTON_SELECTOR,
+                state="visible",
+                timeout=self.settings.selector_wait_seconds * 1000,
+            )
+            if button is None:
+                raise RuntimeError("selector returned no element")
+            button.click()
+        except Exception as exc:
+            raise DownloaderRetryableError(
+                "extension_button_unavailable",
+                "The Video downloader extension did not inject a clickable #ytdl_btn "
+                f"for video {video.video_id} within the configured selector timeout: {exc}",
+            ) from exc
+
+        _, link = select_download_format(
+            page,
+            timeout_ms=self.settings.selector_wait_seconds * 1000,
+        )
+        before = snapshot_download_directory(self.download_dir)
+        observed_downloads: list[Any] = []
+
+        def capture_download(download: Any) -> None:
+            observed_downloads.append(download)
+
+        event_attached = False
+        with suppress(Exception):
+            page.on("download", capture_download)
+            event_attached = True
+        try:
+            try:
+                link.click()
+            except Exception as exc:
+                raise DownloaderRetryableError(
+                    "format_click_failed",
+                    f"The selected Video downloader format link could not be clicked: {exc}",
+                ) from exc
+            return poll_for_completed_download(
+                self.download_dir,
+                before,
+                minimum_file_size=self.minimum_file_size,
+                stable_seconds=self.settings.download_stable_seconds,
+                timeout_seconds=self.settings.download_timeout_seconds,
+                monotonic=self._monotonic,
+                sleep=self._sleep,
+                preferred_names=lambda: _suggested_download_names(observed_downloads),
+            )
+        finally:
+            if event_attached:
+                with suppress(Exception):
+                    page.remove_listener("download", capture_download)
+
+    def _write_failure_diagnostic(
+        self,
+        page: Any | None,
+        video: PlaylistVideo,
+        error: BaseException,
+    ) -> None:
+        with suppress(Exception):
+            write_download_diagnostic(
+                page,
+                diagnostics_dir=self.settings.diagnostics_dir,
+                video_id=video.video_id,
+                error=error,
+                edge_version=self.edge_version,
+                extension_version=self.extension.version if self.extension else "unknown",
+            )
+
+    def _stop_playwright(self) -> None:
+        manager = self._playwright_manager
+        self._playwright_manager = None
+        self._playwright = None
+        if manager is not None:
+            with suppress(Exception):
+                manager.stop()
+
+
+def download_video(
+    video: PlaylistVideo,
+    settings: config.AutomationSettings | None = None,
+    **downloader_options: Any,
+) -> Path:
+    """Own a short-lived browser session and download one video."""
+    resolved = config.load_automation_settings() if settings is None else settings
+    options = dict(downloader_options)
+    download_dir = (
+        _configured_import_directory()
+        if options.get("download_dir") is None
+        else Path(options["download_dir"]).expanduser().resolve()
+    )
+    minimum_file_size = options.get(
+        "minimum_file_size",
+        DEFAULT_MINIMUM_DOWNLOAD_BYTES,
+    )
+    existing = find_existing_download(
+        download_dir,
+        video.video_id,
+        minimum_file_size=minimum_file_size,
+    )
+    if existing is not None:
+        return existing
+    options["download_dir"] = download_dir
+    with EdgeDownloader(resolved, **options) as downloader:
+        return downloader.download(video)
+
+
+def read_edge_version(edge_path: Path) -> str:
+    """Return a bounded Edge version string for diagnostics."""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            [str(edge_path), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=creation_flags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    output = (completed.stdout or completed.stderr).strip()
+    return _redact_sensitive_text(output)[:200] or "unknown"
+
+
+def _registered_edge_paths() -> list[str]:
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"
+    paths: list[str] = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (0, getattr(winreg, "KEY_WOW64_32KEY", 0), getattr(winreg, "KEY_WOW64_64KEY", 0)):
+            try:
+                with winreg.OpenKey(
+                    hive,
+                    key_path,
+                    0,
+                    winreg.KEY_READ | view,
+                ) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+            except OSError:
+                continue
+            if isinstance(value, str) and value.strip():
+                paths.append(value)
+    return paths
+
+
+def _environment_path(
+    environment: Mapping[str, str],
+    name: str,
+) -> Path | None:
+    value = next(
+        (
+            candidate
+            for key, candidate in environment.items()
+            if key.casefold() == name.casefold()
+        ),
+        "",
+    )
+    return Path(value) if value.strip() else None
+
+
+def _path_from_registry_value(value: str | Path) -> Path | None:
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.startswith('"') and '"' in raw[1:]:
+        raw = raw[1 : raw.index('"', 1)]
+    return Path(raw.strip('"'))
+
+
+def _default_extension_root(
+    extension_id: str,
+    environment: Mapping[str, str],
+) -> Path:
+    local_app_data = _environment_path(environment, "LOCALAPPDATA")
+    if local_app_data is None:
+        raise DownloaderConfigError(
+            "extension_not_found",
+            "LOCALAPPDATA is unavailable, so the installed Edge extension directory "
+            f"for {extension_id} cannot be located.",
+        )
+    return (
+        local_app_data
+        / "Microsoft"
+        / "Edge"
+        / "User Data"
+        / "Default"
+        / "Extensions"
+        / extension_id
+    )
+
+
+def _extension_directory_version_key(name: str) -> tuple[int, ...] | None:
+    match = _EXTENSION_VERSION_PATTERN.fullmatch(name)
+    if match is None:
+        return None
+    parts = tuple(int(part) for part in match.group("version").split("."))
+    revision = int(match.group("revision") or 0)
+    return (*parts, *((0,) * (4 - len(parts))), revision)
+
+
+def _read_extension_manifest(extension_dir: Path) -> dict[str, Any]:
+    manifest_path = extension_dir / "manifest.json"
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as exc:
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            f"The selected extension version has no manifest.json: {extension_dir}",
+        ) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            f"Cannot read the selected extension manifest {manifest_path}: {exc}",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            f"The extension manifest at {manifest_path} is not a JSON object.",
+        )
+    return payload
+
+
+def _validate_extension_manifest(
+    extension_dir: Path,
+    manifest: Mapping[str, Any],
+) -> None:
+    if manifest.get("manifest_version") != 3:
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            "The installed Video downloader extension is not Manifest V3. "
+            "Install a compatible current version.",
+        )
+    permissions = manifest.get("permissions")
+    if (
+        not isinstance(permissions, list)
+        or "downloads" not in permissions
+    ):
+        raise DownloaderConfigError(
+            "extension_incompatible",
+            "The Video downloader Manifest V3 extension no longer declares the required "
+            "downloads permission.",
+        )
+
+    content_scripts = manifest.get("content_scripts")
+    if not isinstance(content_scripts, list):
+        content_scripts = []
+    for content_script in content_scripts:
+        if not isinstance(content_script, dict):
+            continue
+        matches = content_script.get("matches")
+        scripts = content_script.get("js")
+        if (
+            isinstance(matches, list)
+            and any(
+                isinstance(pattern, str) and _matches_youtube(pattern)
+                for pattern in matches
+            )
+            and isinstance(scripts, list)
+            and scripts
+            and all(
+                isinstance(script, str)
+                and script.strip()
+                and _extension_script_exists(extension_dir, script)
+                for script in scripts
+            )
+        ):
+            return
+    raise DownloaderConfigError(
+        "extension_incompatible",
+        "The Video downloader extension has no valid YouTube content script. "
+        "Its selectors or permissions may have changed; reinstall a compatible version.",
+    )
+
+
+def _matches_youtube(pattern: str) -> bool:
+    if pattern == "<all_urls>":
+        return True
+    candidate = pattern.replace("*://", "https://", 1)
+    try:
+        hostname = (urlparse(candidate).hostname or "").lower().lstrip("*.")
+    except ValueError:
+        return False
+    return hostname == "youtube.com" or hostname.endswith(".youtube.com")
+
+
+def _extension_script_exists(extension_dir: Path, relative_script: str) -> bool:
+    try:
+        root = extension_dir.resolve()
+        script_path = (extension_dir / relative_script).resolve()
+        script_path.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return script_path.is_file()
+
+
+def _is_download_candidate(path: Path) -> bool:
+    return (
+        not path.name.startswith(".")
+        and path.suffix.casefold() not in {".crdownload", ".part", ".tmp"}
+    )
+
+
+def _has_incomplete_companion(path: Path) -> bool:
+    return Path(f"{path}.crdownload").exists()
+
+
+def _query_selector(page: Any, selector: str) -> Any | None:
+    query_selector = getattr(page, "query_selector", None)
+    if callable(query_selector):
+        with suppress(Exception):
+            return query_selector(selector)
+    locator_factory = getattr(page, "locator", None)
+    if callable(locator_factory):
+        with suppress(Exception):
+            locator = locator_factory(selector)
+            if locator.count() > 0:
+                return locator.first
+    return None
+
+
+def _configured_import_directory() -> Path:
+    from ..import_center import load_import_directory
+
+    return load_import_directory().expanduser().resolve()
+
+
+def _ensure_profile_isolated(
+    profile_dir: Path,
+    extension_dir: Path | None,
+    environment: Mapping[str, str],
+) -> None:
+    profile = profile_dir.expanduser().resolve()
+    local_app_data = _environment_path(environment, "LOCALAPPDATA")
+    protected: list[tuple[str, Path]] = []
+    if extension_dir is not None:
+        protected.append(
+            ("extension installation", extension_dir.expanduser().resolve())
+        )
+    if local_app_data is not None:
+        protected.append(
+            (
+                "Edge user-data directory (including the Default profile)",
+                (
+                    local_app_data
+                    / "Microsoft"
+                    / "Edge"
+                    / "User Data"
+                ).resolve(),
+            )
+        )
+    for label, protected_path in protected:
+        if _paths_overlap(profile, protected_path):
+            raise DownloaderConfigError(
+                "profile_not_isolated",
+                "DKOL_AUTOMATION_EDGE_PROFILE_DIR must be an independent automation "
+                f"profile and cannot overlap the {label}: {protected_path}",
+            )
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    first_identity = os.path.normcase(str(first))
+    second_identity = os.path.normcase(str(second))
+    if first_identity == second_identity:
+        return True
+    try:
+        first.relative_to(second)
+        return True
+    except ValueError:
+        pass
+    try:
+        second.relative_to(first)
+        return True
+    except ValueError:
+        return False
+
+
+def _sync_playwright_factory() -> Any:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise DownloaderConfigError(
+            "playwright_missing",
+            "Playwright is not installed. Install the project automation extra before "
+            "running the Edge downloader.",
+        ) from exc
+    return sync_playwright()
+
+
+def _suggested_download_names(downloads: Iterable[Any]) -> list[str]:
+    names: list[str] = []
+    for download in downloads:
+        with suppress(Exception):
+            suggested = download.suggested_filename
+            if isinstance(suggested, str) and suggested:
+                names.append(suggested)
+    return names
+
+
+def _atomic_finalize_download(
+    source: Path,
+    download_dir: Path,
+    video: PlaylistVideo,
+    *,
+    minimum_file_size: int,
+) -> Path:
+    try:
+        if (
+            not source.is_file()
+            or source.stat().st_size <= minimum_file_size
+            or _has_incomplete_companion(source)
+        ):
+            raise DownloaderRetryableError(
+                "download_incomplete",
+                f"The downloaded file for {video.video_id} is not a complete MP4.",
+            )
+    except OSError as exc:
+        raise DownloaderRetryableError(
+            "download_incomplete",
+            f"Cannot validate the downloaded file for {video.video_id}: {exc}",
+        ) from exc
+
+    title = sanitize_windows_title(video.title)
+    base = download_dir / f"{video.video_id}_{title}.mp4"
+    if source == base:
+        return source
+
+    existing = find_existing_download(
+        download_dir,
+        video.video_id,
+        minimum_file_size=minimum_file_size,
+    )
+    if existing is not None and existing != source:
+        return existing
+
+    for collision in range(0, 10_000):
+        target = (
+            base
+            if collision == 0
+            else base.with_name(f"{base.stem} ({collision + 1}){base.suffix}")
+        )
+        try:
+            with target.open("xb"):
+                pass
+        except FileExistsError:
+            continue
+        try:
+            os.replace(source, target)
+            return target
+        except OSError as exc:
+            with suppress(OSError):
+                if target.exists() and target.stat().st_size == 0:
+                    target.unlink()
+            raise DownloaderRetryableError(
+                "download_finalize_failed",
+                "The completed video could not be atomically renamed inside the import "
+                f"directory {download_dir}: {exc}",
+            ) from exc
+    raise DownloaderRetryableError(
+        "download_finalize_failed",
+        f"Too many filename collisions while finalizing video {video.video_id}.",
+    )
+
+
+def _safe_page_url(page: Any | None) -> str:
+    if page is None:
+        return "unavailable"
+    try:
+        raw_url = str(page.url)
+        parsed = urlparse(raw_url)
+    except Exception:
+        return "unavailable"
+    hostname = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme in {"http", "https"}
+        and (hostname == "youtube.com" or hostname.endswith(".youtube.com"))
+        and parsed.path.rstrip("/") == "/watch"
+    ):
+        video_ids = parse_qs(parsed.query).get("v", [])
+        query = urlencode({"v": video_ids[0]}) if video_ids else ""
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query, ""))
+    if parsed.scheme in {"http", "https"}:
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    return raw_url.split("?", 1)[0].split("#", 1)[0]
+
+
+def _bounded_page_text(page: Any | None, limit: int) -> str:
+    if page is None:
+        return "unavailable"
+    try:
+        text = page.locator("body").inner_text(timeout=5_000)
+    except Exception as exc:
+        return f"unavailable ({type(exc).__name__})"
+    return str(text)[:limit]
+
+
+def _redact_sensitive_text(value: str) -> str:
+    redacted = _BEARER_PATTERN.sub("Bearer <redacted>", value)
+    redacted = _SENSITIVE_ASSIGNMENT_PATTERN.sub(
+        lambda match: f"{match.group(1)}=<redacted>",
+        redacted,
+    )
+
+    def redact_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        with suppress(ValueError):
+            parsed = urlparse(raw)
+            hostname = (parsed.hostname or "").lower()
+            query = parse_qs(parsed.query)
+            if (
+                (hostname == "youtube.com" or hostname.endswith(".youtube.com"))
+                and parsed.path.rstrip("/") == "/watch"
+                and set(query) <= {"v"}
+            ):
+                return raw
+            if parsed.query or (parsed.hostname or "").lower().endswith("googlevideo.com"):
+                return "<redacted-url>"
+        return raw
+
+    return _URL_PATTERN.sub(redact_url, redacted)
+
+
+__all__ = [
+    "DEFAULT_MINIMUM_DOWNLOAD_BYTES",
+    "ITAG_18_SELECTOR",
+    "ITAG_22_SELECTOR",
+    "YTDL_BUTTON_SELECTOR",
+    "DownloadDiagnostic",
+    "DownloaderConfigError",
+    "DownloaderError",
+    "DownloaderErrorCategory",
+    "DownloaderRetryableError",
+    "EdgeDownloader",
+    "ExtensionInstallation",
+    "FileSnapshot",
+    "download_video",
+    "find_existing_download",
+    "locate_edge_executable",
+    "locate_edge_extension",
+    "poll_for_completed_download",
+    "read_edge_version",
+    "sanitize_windows_title",
+    "select_download_format",
+    "snapshot_download_directory",
+    "write_download_diagnostic",
+]
