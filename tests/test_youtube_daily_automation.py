@@ -758,7 +758,7 @@ def test_pending_import_retry_batches_other_persisted_downloads(
     assert {record.import_job_id for record in state.videos.values()} == {"job-1"}
 
 
-def test_pending_import_retry_batches_newly_downloaded_path(
+def test_pending_import_retry_precedes_unrelated_pending_download_and_browser(
     monkeypatch,
     tmp_path,
 ):
@@ -787,21 +787,31 @@ def test_pending_import_retry_batches_newly_downloaded_path(
             ),
         },
     )
-    downloader, imports, _ = _install_fakes(
+    downloader, imports, seen_pages = _install_fakes(
         monkeypatch,
         tmp_path,
         _entries(VIDEO_IDS[1]),
     )
+    browser_factory_calls = []
+
+    def unavailable_browser(settings):
+        browser_factory_calls.append(settings)
+        raise RuntimeError("Chromium unavailable")
+
+    monkeypatch.setattr(daily, "ChromiumExtensionDownloader", unavailable_browser)
 
     result = _run(settings, imports)
 
     assert result.outcome == RunOutcome.DOWNLOADED_IMPORT_STARTED
-    assert downloader.download_calls == [VIDEO_IDS[1]]
-    assert len(imports.start_calls) == 1
-    assert set(imports.start_calls[0]) == {
-        str(retry_path.resolve()),
-        str((tmp_path / "downloads" / f"{VIDEO_IDS[1]}.mp4").resolve()),
-    }
+    assert result.downloaded_video_ids == (VIDEO_IDS[0],)
+    assert browser_factory_calls == []
+    assert seen_pages == []
+    assert downloader.download_calls == []
+    assert imports.start_calls == [(str(retry_path.resolve()),)]
+    state = StateStore(settings).load()
+    assert state.videos[VIDEO_IDS[0]].final_status == VideoStatus.IMPORT_RUNNING
+    assert state.videos[VIDEO_IDS[1]].final_status == VideoStatus.FAILED
+    _assert_single_run_artifacts(settings, result)
 
 
 def test_pending_import_retry_attaches_refreshed_matching_active_job(
@@ -904,10 +914,8 @@ def test_nonretryable_import_failure_with_download_is_not_retried(
                 VIDEO_IDS[0],
                 path=downloaded,
                 final_status=VideoStatus.FAILED,
-                import_job_id="failed-job",
                 retryable=False,
                 error="unsupported format",
-                consumed_import_job_ids=("failed-job",),
             )
         },
     )
@@ -918,6 +926,10 @@ def test_nonretryable_import_failure_with_download_is_not_retried(
     assert result.outcome == RunOutcome.NO_NEW_VIDEO
     assert downloader.download_calls == []
     assert imports.start_calls == []
+    assert (
+        StateStore(settings).load().videos[VIDEO_IDS[0]].final_status
+        == VideoStatus.FAILED
+    )
 
 
 def test_matching_active_job_attaches_subset_and_defers_unrelated_pending_paths(

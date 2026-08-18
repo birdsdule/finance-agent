@@ -274,11 +274,7 @@ def _run_locked(
             progress.retryable = sync_retryable
         state = store.load()
         pending_import_retries = _pending_import_retries(state)
-        if (
-            not dry_run
-            and pending_import_retries
-            and not _has_pending_download_work(state)
-        ):
+        if not dry_run and pending_import_retries:
             pending = _merge_pending_records(
                 _downloaded_records(state),
                 pending_import_retries,
@@ -906,15 +902,10 @@ def _apply_import_status(
 
 def _downloaded_records(state: AutomationState) -> list[tuple[str, str]]:
     candidates: list[tuple[str, str, str]] = []
-    terminal = {
-        VideoStatus.IMPORT_RUNNING,
-        VideoStatus.COMPLETED,
-        VideoStatus.COMPLETED_WITH_ERRORS,
-    }
     for video_id, record in state.videos.items():
         if (
             record.download_status != VideoStatus.DOWNLOADED
-            or record.final_status in terminal
+            or record.final_status != VideoStatus.DOWNLOADED
             or record.import_job_id is not None
             or not record.download_path
         ):
@@ -947,23 +938,6 @@ def _pending_import_retries(state: AutomationState) -> list[tuple[str, str]]:
         candidates.append((record.first_seen_at, video_id, str(path.resolve())))
     candidates.sort()
     return [(video_id, path) for _, video_id, path in candidates]
-
-
-def _has_pending_download_work(state: AutomationState) -> bool:
-    for record in state.videos.values():
-        if record.download_status in {
-            VideoStatus.DISCOVERED,
-            VideoStatus.DOWNLOADING,
-        }:
-            return True
-        if not record.retryable:
-            continue
-        if record.download_status == VideoStatus.FAILED:
-            return True
-        if record.final_status == VideoStatus.FAILED:
-            if not record.download_path or not Path(record.download_path).is_file():
-                return True
-    return False
 
 
 def _merge_pending_records(
