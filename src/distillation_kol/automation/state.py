@@ -261,7 +261,7 @@ def ensure_automation_directories(
         resolved.runs_dir,
         resolved.logs_dir,
         resolved.diagnostics_dir,
-        resolved.edge_profile_dir,
+        resolved.chromium_profile_dir,
     ):
         path.mkdir(parents=True, exist_ok=True)
     return resolved

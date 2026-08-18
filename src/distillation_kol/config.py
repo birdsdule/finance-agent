@@ -65,7 +65,7 @@ class AutomationSettings:
     runs_dir: Path
     logs_dir: Path
     diagnostics_dir: Path
-    edge_profile_dir: Path
+    chromium_profile_dir: Path
     edge_extension_id: str
     kol_id: str
     playlist_scan_limit: int
@@ -236,10 +236,15 @@ def load_automation_settings(
             "diagnostics",
             base=automation_root,
         ),
-        edge_profile_dir=_resolved_path(
+        chromium_profile_dir=_resolved_path(
             environment,
-            "DKOL_AUTOMATION_EDGE_PROFILE_DIR",
-            "edge-profile",
+            (
+                "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR"
+                if "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR" in environment
+                or "DKOL_AUTOMATION_EDGE_PROFILE_DIR" not in environment
+                else "DKOL_AUTOMATION_EDGE_PROFILE_DIR"
+            ),
+            "chromium-profile",
             base=automation_root,
         ),
         edge_extension_id=_extension_id(environment),

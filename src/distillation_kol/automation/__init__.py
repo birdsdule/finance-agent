@@ -44,6 +44,7 @@ from .state import (  # noqa: E402
     VideoRecord,
 )
 from .downloader import (  # noqa: E402
+    ChromiumExtensionDownloader,
     DownloaderConfigError,
     DownloaderError,
     DownloaderErrorCategory,
@@ -56,6 +57,7 @@ from .downloader import (  # noqa: E402
 __all__ = [
     "AutomationState",
     "AutomationStateError",
+    "ChromiumExtensionDownloader",
     "DownloaderConfigError",
     "DownloaderError",
     "DownloaderErrorCategory",

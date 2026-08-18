@@ -1,5 +1,21 @@
 # YouTube 每日自动化实施计划
 
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development
+> (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use
+> checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 使用已安装的 Edge Video downloader 扩展源码，通过 Playwright 管理的 Chromium
+稳定下载播放列表中的 MP4，并接入后续每日自动化。
+
+**Architecture:** 扩展源码始终从 Edge Default profile 的只读 Extensions 目录解析，但浏览器
+运行时使用 Playwright bundled Chromium、独立 persistent profile 和可见窗口。下载器在访问
+播放列表或视频页前验证配置 ID 对应的 MV3 service worker 已加载，并用单一 monotonic deadline
+协调 download event 与 `chrome.downloads` 文件系统回退。
+
+**Tech Stack:** Python 3.11、Playwright sync API、Manifest V3、pytest、Ruff。
+
+---
+
 对应设计：
 `docs/superpowers/specs/2026-08-18-youtube-daily-automation-design.md`
 
@@ -20,7 +36,8 @@
    自动化根目录解析，不能依赖 Task Scheduler 的工作目录。
 4. 增加自动化包公共类型和状态常量；后续自动化组件只消费 `AutomationSettings`，不直接读取
    自动化环境变量或模块级配置值。
-5. 安装 Playwright Python 包；使用系统 Edge，不下载 Chromium。
+5. 安装 Playwright Python 包，并只执行 `python -m playwright install chromium` 安装
+   Playwright 管理的 Chromium；不安装 Firefox 或 WebKit。
 
 验证：
 
@@ -53,29 +70,59 @@ python -m ruff check src tests
 python -m pytest tests/test_automation_state.py tests/test_automation_playlist.py -q
 ```
 
-## 任务 3：Edge 扩展下载器
+## 任务 3：Chromium 扩展下载器
 
 文件：
 
-- 新增 `src/distillation_kol/automation/downloader.py`
-- 新增 `tests/test_automation_downloader.py`
+- 修改 `src/distillation_kol/config.py`
+- 修改 `src/distillation_kol/automation/__init__.py`
+- 修改 `src/distillation_kol/automation/downloader.py`
+- 修改 `src/distillation_kol/automation/state.py`
+- 修改 `tests/test_automation_config.py`
+- 修改 `tests/test_automation_downloader.py`
+- 修改 `pyproject.toml`
+- 修改 `docs/superpowers/specs/2026-08-18-youtube-daily-automation-design.md`
 
 步骤：
 
-1. 定位 `msedge.exe`。
-2. 定位扩展 ID 下最高版本目录并校验 manifest。
-3. 使用 Playwright persistent context 启动可见 Edge，加载独立 profile 和扩展。
-4. 打开 watch URL，等待 `#ytdl_btn`。
-5. 点击 itag 18，回退 itag 22。
-6. 同时监听 Playwright download event并轮询目录。
-7. 校验 `.crdownload` 消失、文件大于 1 MB、大小稳定 10 秒。
-8. 将文件原子重命名为 `<video-id>_<sanitized-title>.mp4`。
-9. 失败时保存截图、HTML 摘要和版本信息。
+- [x] 将公开实现命名为 `ChromiumExtensionDownloader`；保留
+  `EdgeDownloader = ChromiumExtensionDownloader` 兼容别名，但新代码和文档不再要求
+  `msedge.exe`。
+- [x] 从 Edge Default Extensions 目录定位最高版本扩展，校验 Manifest V3、`key`、
+  background service worker、downloads permission 和 YouTube content script，且不复制或修改
+  扩展文件。
+- [x] 调用 `playwright.chromium.launch_persistent_context()`，传入独立
+  `user_data_dir`、`headless=False`、`--disable-extensions-except` 和 `--load-extension`，
+  不传 `channel` 或 `executable_path`。
+- [x] 启动后检查 `context.service_workers`，必要时
+  `context.wait_for_event("serviceworker", predicate=..., timeout=selector_timeout)`；若 URL
+  不是 `chrome-extension://<configured-id>/...`，关闭 context 并抛出不可重试
+  `extension_not_loaded`。
+- [x] 诊断信息记录 `context.browser.version` 的 Chromium 版本和 manifest 扩展版本。
+- [x] 实现 `extension_download_filename(raw_title)`，逐步复现 0.9.1 content/background
+  filename 变换；匹配只允许精确文件名或 Chrome `conflictAction: uniquify` 产生的
+  `name (N).mp4`。
+- [x] 在格式点击前拍目录快照并创建唯一 monotonic deadline；通过
+  `page.wait_for_timeout()` 驱动同步 Playwright 事件分发，不在 live 路径调用
+  `time.sleep()`。
+- [x] download event 到达后先读取非阻塞 `suggested_filename` 缩小候选范围；只有唯一
+  新建/变更候选稳定、超过最小大小且无 `.crdownload` 后，才调用 `failure()`/`path()`。
+- [x] deadline 到期时，在 page/context 仍活动时 best-effort 调用 `download.cancel()`，
+  然后抛出 `download_timeout`；没有 event 时继续使用 `chrome.downloads` 文件轮询回退。
+- [x] 将完成的 MP4 原子重命名为 `<video-id>_<sanitized-title>.mp4`，拒绝无关并发 MP4 和
+  非 MP4。
+- [x] 单元测试覆盖 Chromium launch options、service-worker 成功/超时关闭、真实 0.9.1
+  文件名/uniquify、只在 `page.wait_for_timeout()` 到达的 late event、未完成 event
+  deadline/cancel，以及无关文件拒绝。
 
 验证：
 
 ```powershell
 python -m pytest tests/test_automation_downloader.py -q
+python -m pytest -q
+python -m ruff check src tests
+python -m playwright install chromium
+python -c "from pathlib import Path; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); e=Path(p.chromium.executable_path); b=p.chromium.launch(headless=True); print(f'{e}|exists={e.is_file()}|version={b.version}'); b.close(); p.stop()"
 ```
 
 ## 任务 4：协调器与导入中心接入
@@ -168,7 +215,7 @@ python -m ruff check src tests
 
 ## 提交策略
 
-1. `feat(automation): add playlist discovery and Edge downloader`
+1. `feat(automation): add playlist discovery and Chromium extension downloader`
 2. `feat(automation): orchestrate daily download and import`
 3. `feat(automation): add scheduler, CLI and dashboard controls`
 
@@ -177,5 +224,5 @@ python -m ruff check src tests
 - `.env`
 - `data/automation/`
 - 下载的视频
-- Edge 自动化 profile
+- Chromium 自动化 profile
 - 自动化日志、截图和页面摘要

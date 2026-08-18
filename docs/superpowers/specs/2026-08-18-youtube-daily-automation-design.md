@@ -10,7 +10,7 @@
 
 发现未处理的新视频后，自动完成：
 
-1. 使用本机 Edge 的 Video downloader 扩展下载 MP4；
+1. 使用 Playwright 管理的 Chromium 加载本机 Edge 的 Video downloader 扩展源码并下载 MP4；
 2. 将视频放入现有 Rhino 导入目录；
 3. 启动现有导入中心后台任务；
 4. 转写、校正口播日期、蒸馏结构化观点；
@@ -21,8 +21,8 @@
 
 ## 已确认的运行环境
 
-- 浏览器：Microsoft Edge；
-- 浏览器配置：`Default`；
+- 浏览器运行时：Playwright 管理的 bundled Chromium（可见窗口）；
+- 扩展来源：Microsoft Edge `Default` 配置的只读安装目录；
 - 扩展名称：Video downloader；
 - 扩展版本：0.9.1；
 - 扩展 ID：`kdchaffofkjcknmfgaimnahkifbcipdf`；
@@ -44,8 +44,8 @@
    - 读取前若干个视频的 ID、标题和链接；
    - 与本地自动化状态比较，计算未处理视频。
 
-2. **Edge 下载器**
-   - 使用 Playwright 的 persistent context 启动 Microsoft Edge；
+2. **Chromium 扩展下载器**
+   - 使用 Playwright 的 persistent context 启动 bundled Chromium；
    - 使用独立自动化浏览器配置，不复制或修改用户的 Default 配置；
    - 通过 `--load-extension` 加载已安装的 Video downloader 扩展目录；
    - 打开视频页并点击扩展注入的 DOM 元素；
@@ -60,7 +60,7 @@
 4. **Windows 定时任务安装器**
    - 创建或更新当前用户的 Windows Task Scheduler 任务；
    - 每天 10:00 开始，每 30 分钟重复一次，到 14:00 结束；
-   - 用户登录时运行，以允许可见 Edge 窗口；
+   - 用户登录时运行，以允许可见 Chromium 窗口；
    - 设置 `StartWhenAvailable`，错过触发时间后尽快补跑；
    - 设置 `WakeToRun`，允许系统唤醒；
    - 禁止并发实例。
@@ -98,23 +98,33 @@ Windows Task Scheduler 负责重试，不在 Python 进程中长时间 sleep：
 
 视频 ID 是自动化层的主去重键。下载文件名包含视频 ID，因此即使标题变化也不会重复下载。
 
-## Edge 与扩展加载
+## Chromium 与 Edge 扩展加载
 
 新增自动化浏览器配置目录：
 
-`data/automation/edge-profile/`
+`data/automation/chromium-profile/`
 
-Playwright 使用系统 Edge channel 启动可见窗口：
+Chrome/Edge branded browser 已移除对 `--load-extension` 和
+`--disable-extensions-except` 的支持，因此不能再使用系统 Edge channel。Playwright 必须安装并
+启动自己管理的 Chromium binary：
 
 - `headless=False`；
 - `--disable-extensions-except=<extension-dir>`；
 - `--load-extension=<extension-dir>`；
+- 不设置 `channel` 或 `executable_path`；
 - 下载目录为当前导入中心配置的目录，默认
   `C:\Users\zhixuandu\Downloads\rhino`；
-- 自动化完成后关闭该 Edge 实例。
+- 自动化完成后关闭该 Chromium context。
 
 运行时动态解析扩展 ID 下版本号最高的目录，不将扩展代码复制进项目。若扩展不存在、被禁用或
 manifest 无法读取，任务标记为不可重试配置错误，并在 dashboard 提示重新安装扩展。
+manifest 必须是 MV3，并保留 `key` 与 background service worker；该 `key` 保证 unpacked extension
+在 Chromium 中仍使用配置的扩展 ID。
+
+context 启动后、任何播放列表或视频页导航前，下载器先检查 `context.service_workers`，必要时等待
+`serviceworker` event。只有 URL 为
+`chrome-extension://<configured-extension-id>/...` 才视为加载成功；在 selector timeout 内未出现
+时，必须先关闭 context，再抛出不可重试 `extension_not_loaded`。
 
 播放列表是公开内容，因此自动化配置默认不登录 YouTube，也不读取 Default 配置中的 Cookies、
 历史记录或凭据。若未来公开访问被 YouTube 拦截，再单独设计登录配置，不在第一版复制用户浏览器
@@ -138,7 +148,7 @@ manifest 无法读取，任务标记为不可重试配置错误，并在 dashboa
 - 页面截图；
 - 页面 HTML 摘要；
 - Playwright 错误；
-- 扩展版本和 Edge 版本。
+- 扩展 manifest 版本和实际 Chromium browser 版本。
 
 ## 下载流程
 
@@ -155,12 +165,23 @@ manifest 无法读取，任务标记为不可重试配置错误，并在 dashboa
 扩展可能通过 `chrome.downloads` 发起下载，而不一定产生 Playwright 的 page download event。
 因此完成判定采用两级策略：
 
-1. 优先监听 Playwright download event；
-2. 同时轮询下载目录：
+1. 格式点击前记录目录快照，并从点击时建立一个覆盖事件等待、文件稳定和完成确认的 monotonic
+   deadline；
+2. 监听 Playwright download event，但事件刚到达时只读取非阻塞的 `suggested_filename`，不立即
+   调用可能等待完成的 `failure()`、`path()` 或 `save_as()`；
+3. 使用 `page.wait_for_timeout()` 驱动轮询，使同步 Playwright 在等待期间仍能派发 late download
+   event，不在 live 路径使用 `time.sleep()`；
+4. 同时轮询下载目录：
    - 出现本次点击后创建的新文件；
    - 不再存在对应 `.crdownload`；
    - 文件大小连续 10 秒保持不变；
    - 文件大小大于 1 MB。
+5. event 存在时以其 suggested filename 缩小候选；若 Playwright 使用 GUID 临时名，只允许关联
+   唯一的新建/变更文件。文件已有稳定完成证据后才调用 `failure()` 和 `path()`，并要求返回路径与
+   唯一候选一致；
+6. 没有 event 时继续按扩展预期文件名执行 `chrome.downloads` 文件系统回退；
+7. deadline 到期时，在 page/context dispatcher 仍活动时 best-effort 调用 `download.cancel()`，
+   然后返回可重试 `download_timeout`。
 
 单个视频下载超时 30 分钟。超时文件和 `.crdownload` 保留用于诊断，但不会传给导入中心。
 
@@ -173,6 +194,14 @@ manifest 无法读取，任务标记为不可重试配置错误，并在 dashboa
 规则：
 
 - video ID 位于最前，作为稳定身份；
+- 下载候选名按已安装扩展 0.9.1 的两阶段规则从原始标题计算：
+  - content：trim，移除结尾 ` - YouTube` 和 trailing periods，删除
+    `[\\/:"*?<>|]`，Windows 下删除 `#` 并将 `&` 替换为 `_`；
+  - background：将 ``[`~!@#$%^&*()_|+\-=?;:'",<>{}[]\\/]`` 替换为 `-`，再处理
+    Windows 非法字符，截断到 240 字符并折叠空白；
+- 只接受精确候选名或 Chrome `conflictAction: uniquify` 生成的 `name (1).mp4`、
+  `name (2).mp4` 等受控变体；候选必须在点击前快照后新建或发生变化；
+- 无关并发 `.mp4` 和所有非 MP4 文件均不得被认领；
 - 标题移除 Windows 非法字符；
 - 标题最多保留 100 个字符；
 - 已存在同 video ID 的完整 MP4 时视为已下载；
@@ -217,7 +246,7 @@ manifest 无法读取，任务标记为不可重试配置错误，并在 dashboa
 - `runs/<timestamp>.json`：每次调度运行结果；
 - `logs/<timestamp>.log`：文本日志；
 - `diagnostics/<timestamp>/`：失败截图和页面摘要；
-- `edge-profile/`：独立 Playwright Edge 配置。
+- `chromium-profile/`：独立 Playwright Chromium persistent profile。
 
 每个视频记录：
 
@@ -281,8 +310,9 @@ dkol automate status
 
 ### 需要用户处理
 
-- Edge 未安装；
+- Playwright-managed Chromium binary 未安装；
 - Video downloader 扩展不存在；
+- Chromium 未在 selector timeout 内加载配置 ID 的 MV3 service worker；
 - 扩展选择器/格式 ID 已变化；
 - 下载目录无权限；
 - Task Scheduler 注册失败；
@@ -309,11 +339,13 @@ automation = [
 ]
 ```
 
-使用系统 Microsoft Edge，不额外下载 Playwright Chromium。安装过程验证：
+只安装 Chromium browser binary：
 
 - Python Playwright 可导入；
-- `msedge.exe` 可定位；
+- `python -m playwright install chromium` 成功；
+- `playwright.chromium.executable_path` 指向存在的文件；
 - 扩展目录存在；
+- 本地扩展启动测试能观察到配置 ID 的 service worker；
 - 播放列表可打开；
 - `--dry-run` 可提取最新视频。
 
@@ -326,6 +358,11 @@ automation = [
 - 跨天补跑按旧到新、单次最多 3 个；
 - 文件名清理；
 - 扩展版本目录解析；
+- Chromium persistent-context 参数和 service-worker 身份验证；
+- 0.9.1 精确文件名转换和 Chrome uniquify 变体；
+- 仅在 `page.wait_for_timeout()` 期间派发的 late download event；
+- incomplete/hanging event 到达统一 deadline 后 cancel；
+- 无关并发 MP4 和非 MP4 拒绝；
 - 下载完成判定；
 - 状态原子写入和恢复；
 - import job 关联与状态转换；
@@ -334,7 +371,8 @@ automation = [
 ### 集成测试
 
 - 使用本地 HTML fixture 模拟 playlist 和 watch 页面；
-- 使用测试扩展 fixture 注入 `#ytdl_btn` 和格式链接；
+- 使用本地测试扩展 fixture 验证 Chromium MV3 service worker 加载，并注入 `#ytdl_btn` 和格式
+  链接；
 - 下载小型测试文件后启动 mock import job；
 - dashboard AppTest 验证自动化状态区域渲染；
 - 所有网络、扩展、下载和导入失败均不会导致未捕获异常。

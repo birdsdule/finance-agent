@@ -10,14 +10,15 @@ from distillation_kol import config
 from distillation_kol.automation import PlaylistVideo
 from distillation_kol.automation import downloader as downloader_module
 from distillation_kol.automation.downloader import (
+    ChromiumExtensionDownloader,
     DEFAULT_MINIMUM_DOWNLOAD_BYTES,
     DownloaderConfigError,
     DownloaderRetryableError,
     EdgeDownloader,
     ExtensionInstallation,
     download_video,
+    extension_download_filename,
     find_existing_download,
-    locate_edge_executable,
     locate_edge_extension,
     poll_for_completed_download,
     sanitize_windows_title,
@@ -61,12 +62,15 @@ def _write_manifest(
 ):
     directory.mkdir(parents=True)
     (directory / "content.js").write_text("// fixture", encoding="utf-8")
+    (directory / "background.js").write_text("// fixture", encoding="utf-8")
     (directory / "manifest.json").write_text(
         json.dumps(
             {
                 "name": "Video downloader",
                 "version": version,
                 "manifest_version": manifest_version,
+                "key": "fixture-key",
+                "background": {"service_worker": "background.js"},
                 "permissions": list(permissions),
                 "content_scripts": [
                     {
@@ -80,50 +84,8 @@ def _write_manifest(
     )
 
 
-def test_edge_path_prefers_program_files_x86_then_program_files(tmp_path):
-    x86 = tmp_path / "Program Files (x86)"
-    x64 = tmp_path / "Program Files"
-    x86_edge = x86 / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-    x64_edge = x64 / "Microsoft" / "Edge" / "Application" / "msedge.exe"
-    x86_edge.parent.mkdir(parents=True)
-    x64_edge.parent.mkdir(parents=True)
-    x86_edge.write_bytes(b"edge")
-    x64_edge.write_bytes(b"edge")
-
-    located = locate_edge_executable(
-        environ={
-            "ProgramFiles(x86)": str(x86),
-            "ProgramFiles": str(x64),
-        },
-        registry_reader=lambda: [tmp_path / "registry" / "msedge.exe"],
-    )
-
-    assert located == x86_edge
-
-
-def test_edge_path_uses_registered_app_path_after_standard_paths(tmp_path):
-    registered = tmp_path / "registered" / "msedge.exe"
-    registered.parent.mkdir()
-    registered.write_bytes(b"edge")
-
-    located = locate_edge_executable(
-        environ={"ProgramFiles": str(tmp_path / "missing")},
-        registry_reader=lambda: [f'"{registered}"'],
-    )
-
-    assert located == registered
-
-
-def test_edge_path_missing_is_explicit_configuration_error(tmp_path):
-    with pytest.raises(DownloaderConfigError) as exc_info:
-        locate_edge_executable(
-            environ={"ProgramFiles": str(tmp_path / "missing")},
-            registry_reader=lambda: [],
-        )
-
-    assert exc_info.value.code == "edge_not_found"
-    assert exc_info.value.retryable is False
-    assert "Microsoft Edge" in str(exc_info.value)
+def test_edge_downloader_remains_a_compatibility_alias():
+    assert EdgeDownloader is ChromiumExtensionDownloader
 
 
 def test_extension_selects_highest_numeric_version(tmp_path):
@@ -187,6 +149,38 @@ def test_extension_rejects_manifest_version_that_does_not_match_directory(tmp_pa
     assert "directory" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        (lambda manifest: manifest.pop("key"), "manifest has no key"),
+        (
+            lambda manifest: manifest.update(
+                {"background": {"service_worker": "missing.js"}}
+            ),
+            "service worker",
+        ),
+    ],
+)
+def test_extension_requires_stable_key_and_background_service_worker(
+    tmp_path,
+    mutation,
+    expected,
+):
+    extension_id = "abcdefghijklmnopabcdefghijklmnop"
+    version_dir = tmp_path / extension_id / "1.0.0_0"
+    _write_manifest(version_dir, version="1.0.0")
+    manifest_path = version_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mutation(manifest)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        locate_edge_extension(extension_id, extension_root=version_dir.parent)
+
+    assert exc_info.value.code == "extension_incompatible"
+    assert expected in str(exc_info.value)
+
+
 def test_extension_missing_is_explicit_configuration_error(tmp_path):
     with pytest.raises(DownloaderConfigError) as exc_info:
         locate_edge_extension(
@@ -203,6 +197,16 @@ def test_windows_title_sanitization_removes_invalid_and_reserved_names():
     assert sanitize_windows_title("CON") == "_CON"
     assert sanitize_windows_title("   ") == "video"
     assert len(sanitize_windows_title("x" * 150)) == 100
+
+
+def test_extension_filename_matches_installed_091_windows_pipeline():
+    assert extension_download_filename(
+        "  Macro #1 & Tech @ Close... - YouTube  "
+    ) == "Macro 1 - Tech - Close.mp4"
+    assert extension_download_filename('Rates: "A/B" | outlook?.') == (
+        "Rates AB outlook.mp4"
+    )
+    assert len(extension_download_filename("x" * 300)) == 240
 
 
 def test_existing_download_reuses_only_large_complete_prefixed_mp4(tmp_path):
@@ -343,7 +347,7 @@ def test_polling_ignores_old_incomplete_small_and_accepts_stable_complete(tmp_pa
         timeout_seconds=10,
         poll_interval_seconds=1,
         monotonic=clock.monotonic,
-        sleep=clock.sleep,
+        wait=clock.sleep,
         expected_filenames=("new.mp4",),
     )
 
@@ -371,7 +375,7 @@ def test_polling_recognizes_an_existing_file_changed_after_click(tmp_path):
         timeout_seconds=5,
         poll_interval_seconds=1,
         monotonic=clock.monotonic,
-        sleep=clock.sleep,
+        wait=clock.sleep,
         expected_filenames=("changed.mp4",),
     )
 
@@ -402,14 +406,55 @@ def test_polling_ignores_concurrent_unrelated_mp4_and_other_extensions(tmp_path)
         timeout_seconds=10,
         poll_interval_seconds=1,
         monotonic=clock.monotonic,
-        sleep=clock.sleep,
-        expected_filenames=("../Expected: safe title.mp4",),
+        wait=clock.sleep,
+        expected_filenames=("Expected safe title.mp4",),
     )
 
     assert result == expected
     assert unrelated_mp4.is_file()
     assert unrelated_webm.is_file()
     assert clock.value >= 5
+
+
+@pytest.mark.parametrize("suffix", ["", " (1)", " (2)", " (99)"])
+def test_polling_accepts_only_exact_or_chrome_uniquify_filename(tmp_path, suffix):
+    before = snapshot_download_directory(tmp_path)
+    candidate = tmp_path / f"Macro 1 - Tech - Close{suffix}.mp4"
+    candidate.write_bytes(b"x" * 30)
+    clock = FakeClock()
+
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=1,
+        timeout_seconds=3,
+        monotonic=clock.monotonic,
+        wait=clock.sleep,
+        expected_filenames=("Macro 1 - Tech - Close.mp4",),
+    )
+
+    assert result == candidate
+
+
+def test_polling_rejects_uncontrolled_filename_variant(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    (tmp_path / "Macro 1 - Tech - Close copy.mp4").write_bytes(b"x" * 30)
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        poll_for_completed_download(
+            tmp_path,
+            before,
+            minimum_file_size=10,
+            stable_seconds=1,
+            timeout_seconds=2,
+            monotonic=clock.monotonic,
+            wait=clock.sleep,
+            expected_filenames=("Macro 1 - Tech - Close.mp4",),
+        )
+
+    assert exc_info.value.code == "download_timeout"
 
 
 def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
@@ -426,7 +471,7 @@ def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
             timeout_seconds=3,
             poll_interval_seconds=1,
             monotonic=clock.monotonic,
-            sleep=clock.sleep,
+            wait=clock.sleep,
             expected_filenames=("never.mp4",),
         )
 
@@ -469,7 +514,7 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
         diagnostics_dir=tmp_path,
         video_id=VIDEO_ID,
         error=RuntimeError("Authorization: Bearer bearer-secret token=query-secret"),
-        edge_version="Microsoft Edge 140.0",
+        chromium_version="Chromium 151.0",
         extension_version="0.9.1",
         max_text_chars=700,
     )
@@ -477,7 +522,7 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     text = artifacts.text_path.read_text(encoding="utf-8")
     assert artifacts.screenshot_path.is_file()
     assert len(text) <= 700
-    assert "Microsoft Edge 140.0" in text
+    assert "Chromium 151.0" in text
     assert "0.9.1" in text
     assert VIDEO_ID in text
     assert f"https://www.youtube.com/watch?v={VIDEO_ID}" in text
@@ -506,7 +551,7 @@ def test_diagnostic_long_error_cannot_displace_dom_structure(tmp_path):
         diagnostics_dir=tmp_path,
         video_id=VIDEO_ID,
         error=RuntimeError("very-long-error-" * 2_000),
-        edge_version="Microsoft Edge 140.0",
+        chromium_version="Chromium 151.0",
         extension_version="0.9.1",
         max_text_chars=700,
     )
@@ -532,15 +577,47 @@ class FakePlaywrightManager:
 
 
 class FakeContext:
-    def __init__(self, page=None):
+    def __init__(
+        self,
+        page=None,
+        *,
+        service_workers=None,
+        waited_worker=None,
+        wait_error=None,
+    ):
         self.page = page
         self.closed = False
+        self.browser = SimpleNamespace(version="151.0.0.0")
+        self.service_workers = (
+            [
+                SimpleNamespace(
+                    url=(
+                        "chrome-extension://"
+                        f"{config.DEFAULT_AUTOMATION_EDGE_EXTENSION_ID}/background.js"
+                    )
+                )
+            ]
+            if service_workers is None
+            else service_workers
+        )
+        self.waited_worker = waited_worker
+        self.wait_error = wait_error
+        self.wait_for_event_calls = []
 
     def new_page(self):
         return self.page
 
     def close(self):
         self.closed = True
+
+    def wait_for_event(self, event, **kwargs):
+        self.wait_for_event_calls.append((event, kwargs))
+        if self.wait_error is not None:
+            raise self.wait_error
+        worker = self.waited_worker
+        if worker is None or not kwargs["predicate"](worker):
+            raise TimeoutError("service worker did not load")
+        return worker
 
 
 class FakeDownload:
@@ -558,7 +635,7 @@ class FakeDownload:
         self.path_error = path_error
         self.failure_calls = 0
         self.path_calls = 0
-        self.save_as_calls = []
+        self.cancel_calls = 0
 
     def failure(self):
         self.failure_calls += 1
@@ -570,18 +647,12 @@ class FakeDownload:
             raise self.path_error
         return self.source
 
-    def save_as(self, path):
-        destination = Path(path)
-        self.save_as_calls.append(destination)
-        if self.source is None:
-            raise RuntimeError("no source")
-        destination.write_bytes(self.source.read_bytes())
+    def cancel(self):
+        self.cancel_calls += 1
 
 
 def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_path):
     settings = _settings(tmp_path)
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     extension = ExtensionInstallation(
@@ -598,26 +669,78 @@ def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_p
         launch_options.update(kwargs)
         return context
 
-    with EdgeDownloader(
+    with ChromiumExtensionDownloader(
         settings,
         download_dir=download_dir,
-        edge_path=edge,
         extension=extension,
         playwright_factory=lambda: manager,
         context_factory=context_factory,
-        edge_version_reader=lambda _: "Microsoft Edge 140.0",
     ) as downloader:
         assert downloader.context is context
+        assert downloader.chromium_version == "151.0.0.0"
 
-    assert launch_options["user_data_dir"] == str(settings.edge_profile_dir)
+    assert launch_options["user_data_dir"] == str(settings.chromium_profile_dir)
     assert launch_options["headless"] is False
-    assert launch_options["executable_path"] == str(edge)
+    assert "executable_path" not in launch_options
+    assert "channel" not in launch_options
     assert launch_options["accept_downloads"] is True
     assert launch_options["downloads_path"] == str(download_dir)
     assert f"--disable-extensions-except={extension_path}" in launch_options["args"]
     assert f"--load-extension={extension_path}" in launch_options["args"]
     assert "--no-first-run" in launch_options["args"]
     assert "--no-default-browser-check" in launch_options["args"]
+    assert context.closed is True
+    assert manager.stopped is True
+
+
+def test_context_waits_for_configured_extension_service_worker(tmp_path):
+    settings = _settings(tmp_path)
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    manager = FakePlaywrightManager()
+    worker = SimpleNamespace(
+        url=(
+            "chrome-extension://"
+            f"{settings.edge_extension_id}/background.js"
+        )
+    )
+    context = FakeContext(service_workers=[], waited_worker=worker)
+
+    with ChromiumExtensionDownloader(
+        settings,
+        download_dir=tmp_path / "downloads",
+        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+    ):
+        pass
+
+    event, options = context.wait_for_event_calls[0]
+    assert event == "serviceworker"
+    assert options["timeout"] == settings.selector_wait_seconds * 1000
+
+
+def test_context_closes_and_fails_when_extension_service_worker_never_loads(tmp_path):
+    settings = _settings(tmp_path)
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    manager = FakePlaywrightManager()
+    context = FakeContext(
+        service_workers=[],
+        wait_error=TimeoutError("service worker timeout"),
+    )
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        ChromiumExtensionDownloader(
+            settings,
+            download_dir=tmp_path / "downloads",
+            extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+            playwright_factory=lambda: manager,
+            context_factory=lambda **kwargs: context,
+        ).__enter__()
+
+    assert exc_info.value.code == "extension_not_loaded"
+    assert exc_info.value.retryable is False
     assert context.closed is True
     assert manager.stopped is True
 
@@ -629,11 +752,11 @@ def test_context_rejects_default_edge_profile(tmp_path):
     )
     settings = _settings(
         tmp_path,
-        DKOL_AUTOMATION_EDGE_PROFILE_DIR=str(default_profile),
+        DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR=str(default_profile),
     )
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        EdgeDownloader(
+        ChromiumExtensionDownloader(
             settings,
             download_dir=tmp_path / "downloads",
             environ={"LOCALAPPDATA": str(local_app_data)},
@@ -646,8 +769,6 @@ def test_context_rejects_default_edge_profile(tmp_path):
 def test_context_classifies_download_directory_setup_permission_error(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     original_mkdir = Path.mkdir
@@ -660,10 +781,9 @@ def test_context_classifies_download_directory_setup_permission_error(tmp_path, 
     monkeypatch.setattr(Path, "mkdir", deny_download_directory)
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        EdgeDownloader(
+        ChromiumExtensionDownloader(
             settings,
             download_dir=download_dir,
-            edge_path=edge,
             extension=ExtensionInstallation(extension_path, "0.9.1", {}),
         ).__enter__()
 
@@ -675,8 +795,6 @@ def test_context_rejects_existing_unwritable_download_directory(tmp_path, monkey
     settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     original_open = Path.open
@@ -689,10 +807,9 @@ def test_context_rejects_existing_unwritable_download_directory(tmp_path, monkey
     monkeypatch.setattr(Path, "open", deny_write_probe)
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        EdgeDownloader(
+        ChromiumExtensionDownloader(
             settings,
             download_dir=download_dir,
-            edge_path=edge,
             extension=ExtensionInstallation(extension_path, "0.9.1", {}),
         ).__enter__()
 
@@ -711,6 +828,7 @@ class DownloadPage:
         emit_download_event=True,
         event_download=None,
         write_download_file=True,
+        click_advance_seconds=0,
     ):
         self.download_dir = download_dir
         self.available = set(available)
@@ -718,10 +836,13 @@ class DownloadPage:
         self.emit_download_event = emit_download_event
         self.event_download = event_download
         self.write_download_file = write_download_file
+        self.click_advance_seconds = click_advance_seconds
         self.goto_call = None
         self.wait_calls = []
         self.handlers = {}
         self.closed = False
+        self.clock = None
+        self.wait_timeout_calls = []
         self.button = FakeElement()
         self.links = {
             selector: FakeElement(
@@ -762,15 +883,31 @@ class DownloadPage:
     def screenshot(self, *, path, **kwargs):
         Path(path).write_bytes(b"png")
 
+    def wait_for_timeout(self, timeout_ms):
+        self.wait_timeout_calls.append(timeout_ms)
+        if self.clock is None:
+            raise AssertionError("test page clock was not configured")
+        self.clock.sleep(timeout_ms / 1000)
+
     def close(self):
         self.closed = True
 
     def _download(self, selector):
         self.clicked_format = selector
+        if self.clock is not None:
+            self.clock.value += self.click_advance_seconds
         self.download_dir.mkdir(parents=True, exist_ok=True)
         downloaded = self.download_dir / self.downloaded_filename
         if self.write_download_file:
             downloaded.write_bytes(b"x" * 30)
+        elif (
+            self.event_download is not None
+            and self.event_download.source is not None
+            and self.event_download.source.parent == self.download_dir
+            and self.event_download.source.exists()
+        ):
+            payload = self.event_download.source.read_bytes()
+            self.event_download.source.write_bytes(payload + b"x")
         handler = self.handlers.get("download")
         if handler is not None and self.emit_download_event:
             handler(
@@ -784,35 +921,28 @@ class DownloadPage:
 
 def _download_from_test_page(tmp_path, page, *, clock=None):
     settings = _settings(tmp_path)
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True, exist_ok=True)
     manager = FakePlaywrightManager()
     context = FakeContext(page)
-    options = {}
-    if clock is not None:
-        options.update(monotonic=clock.monotonic, sleep=clock.sleep)
+    clock = clock or FakeClock()
+    page.clock = clock
 
-    with EdgeDownloader(
+    with ChromiumExtensionDownloader(
         settings,
         download_dir=page.download_dir,
         minimum_file_size=10,
-        edge_path=edge,
         extension=ExtensionInstallation(extension_path, "0.9.1", {}),
         playwright_factory=lambda: manager,
         context_factory=lambda **kwargs: context,
-        **options,
+        monotonic=clock.monotonic,
     ) as downloader:
         return downloader.download(_video())
 
 
-def test_downloader_consumes_guid_event_path_without_directory_polling(
-    tmp_path,
-    monkeypatch,
-):
+def test_downloader_waits_for_guid_event_path_completion_evidence(tmp_path):
     download_dir = tmp_path / "downloads"
-    event_source = tmp_path / "playwright-artifacts" / "6d54a77d8dbd4bd0"
+    event_source = download_dir / "6d54a77d8dbd4bd0"
     event_source.parent.mkdir()
     event_source.write_bytes(b"x" * 30)
     event_download = FakeDownload(
@@ -824,24 +954,19 @@ def test_downloader_consumes_guid_event_path_without_directory_polling(
         event_download=event_download,
         write_download_file=False,
     )
-    monkeypatch.setattr(
-        downloader_module,
-        "poll_for_completed_download",
-        lambda *args, **kwargs: pytest.fail("event-backed download must not poll"),
-    )
-
     result = _download_from_test_page(tmp_path, page)
 
     assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
-    assert result.read_bytes() == b"x" * 30
+    assert result.read_bytes() == b"x" * 31
     assert event_download.failure_calls == 1
     assert event_download.path_calls == 1
+    assert page.wait_timeout_calls
     assert not event_source.exists()
 
 
-def test_downloader_uses_save_as_when_event_path_is_unavailable(tmp_path):
+def test_downloader_reports_event_path_error_only_after_completion_evidence(tmp_path):
     download_dir = tmp_path / "downloads"
-    event_source = tmp_path / "playwright-artifacts" / "remote-download"
+    event_source = download_dir / "remote-download"
     event_source.parent.mkdir()
     event_source.write_bytes(b"x" * 30)
     event_download = FakeDownload(
@@ -855,13 +980,13 @@ def test_downloader_uses_save_as_when_event_path_is_unavailable(tmp_path):
         write_download_file=False,
     )
 
-    result = _download_from_test_page(tmp_path, page)
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page)
 
-    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
-    assert result.read_bytes() == b"x" * 30
-    assert len(event_download.save_as_calls) == 1
-    assert event_download.save_as_calls[0].parent == download_dir
-    assert event_download.save_as_calls[0].suffix == ".mp4"
+    assert exc_info.value.code == "download_event_path_unavailable"
+    assert event_download.failure_calls == 1
+    assert event_download.path_calls == 1
+    assert page.wait_timeout_calls
 
 
 @pytest.mark.parametrize(
@@ -873,13 +998,15 @@ def test_downloader_uses_save_as_when_event_path_is_unavailable(tmp_path):
 )
 def test_downloader_handles_failed_or_cancelled_event_explicitly(
     tmp_path,
-    monkeypatch,
     failure,
     expected_code,
 ):
     download_dir = tmp_path / "downloads"
+    event_source = download_dir / "failed-guid"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 30)
     event_download = FakeDownload(
-        None,
+        event_source,
         suggested_filename="selected-format.mp4",
         failure=failure,
     )
@@ -888,18 +1015,13 @@ def test_downloader_handles_failed_or_cancelled_event_explicitly(
         event_download=event_download,
         write_download_file=False,
     )
-    monkeypatch.setattr(
-        downloader_module,
-        "poll_for_completed_download",
-        lambda *args, **kwargs: pytest.fail("failed event must not poll"),
-    )
-
     with pytest.raises(DownloaderRetryableError) as exc_info:
         _download_from_test_page(tmp_path, page)
 
     assert exc_info.value.code == expected_code
     assert exc_info.value.retryable is True
     assert event_download.path_calls == 0
+    assert page.wait_timeout_calls
 
 
 def test_downloader_rejects_non_mp4_event_suggestion(tmp_path):
@@ -924,30 +1046,61 @@ def test_downloader_rejects_non_mp4_event_suggestion(tmp_path):
     assert event_source.is_file()
 
 
-def test_downloader_rejects_undersized_event_path(tmp_path):
+def test_incomplete_event_reaches_deadline_and_is_cancelled_without_blocking(tmp_path):
     download_dir = tmp_path / "downloads"
-    event_source = tmp_path / "playwright-artifacts" / "guid"
+    event_source = download_dir / "guid"
     event_source.parent.mkdir()
     event_source.write_bytes(b"x" * 5)
+    event_download = FakeDownload(
+        event_source,
+        suggested_filename="selected-format.mp4",
+    )
     page = DownloadPage(
         download_dir,
-        event_download=FakeDownload(
-            event_source,
-            suggested_filename="selected-format.mp4",
-        ),
+        event_download=event_download,
         write_download_file=False,
     )
 
     with pytest.raises(DownloaderRetryableError) as exc_info:
         _download_from_test_page(tmp_path, page)
 
-    assert exc_info.value.code == "download_incomplete"
+    assert exc_info.value.code == "download_timeout"
+    assert event_download.cancel_calls == 1
+    assert event_download.failure_calls == 0
+    assert event_download.path_calls == 0
     assert event_source.is_file()
+
+
+def test_format_click_time_counts_against_single_download_deadline(tmp_path):
+    download_dir = tmp_path / "downloads"
+    event_source = download_dir / "slow-click-guid"
+    event_source.parent.mkdir()
+    event_source.write_bytes(b"x" * 5)
+    event_download = FakeDownload(
+        event_source,
+        suggested_filename="selected-format.mp4",
+    )
+    page = DownloadPage(
+        download_dir,
+        event_download=event_download,
+        write_download_file=False,
+        click_advance_seconds=19,
+    )
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page, clock=clock)
+
+    assert exc_info.value.code == "download_timeout"
+    assert clock.value == 20
+    assert event_download.cancel_calls == 1
+    assert event_download.failure_calls == 0
+    assert event_download.path_calls == 0
 
 
 def test_downloader_consumes_event_that_arrives_during_polling_fallback(tmp_path):
     download_dir = tmp_path / "downloads"
-    event_source = tmp_path / "playwright-artifacts" / "late-guid"
+    event_source = download_dir / "late-guid"
     event_source.parent.mkdir()
     event_source.write_bytes(b"x" * 30)
     event_download = FakeDownload(
@@ -957,6 +1110,7 @@ def test_downloader_consumes_event_that_arrives_during_polling_fallback(tmp_path
     page = DownloadPage(
         download_dir,
         emit_download_event=False,
+        event_download=event_download,
         write_download_file=False,
     )
 
@@ -971,35 +1125,14 @@ def test_downloader_consumes_event_that_arrives_during_polling_fallback(tmp_path
     assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
     assert event_download.failure_calls == 1
     assert event_download.path_calls == 1
-    assert clock.sleep_count == 1
+    assert clock.sleep_count >= 3
+    assert page.wait_timeout_calls
 
 
 def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(tmp_path):
-    settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
     page = DownloadPage(download_dir)
-    context = FakeContext(page)
-    manager = FakePlaywrightManager()
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
-    extension_path = tmp_path / "extension-id" / "0.9.1_0"
-    extension_path.mkdir(parents=True)
-    extension = ExtensionInstallation(extension_path, "0.9.1", {})
-    clock = FakeClock()
-
-    with EdgeDownloader(
-        settings,
-        download_dir=download_dir,
-        minimum_file_size=10,
-        edge_path=edge,
-        extension=extension,
-        playwright_factory=lambda: manager,
-        context_factory=lambda **kwargs: context,
-        edge_version_reader=lambda _: "Microsoft Edge 140.0",
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    ) as downloader:
-        result = downloader.download(_video())
+    result = _download_from_test_page(tmp_path, page)
 
     assert page.goto_call == (
         f"https://www.youtube.com/watch?v={VIDEO_ID}",
@@ -1018,67 +1151,28 @@ def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(t
 
 
 def test_downloader_trusts_anchor_download_filename_without_download_event(tmp_path):
-    settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
     page = DownloadPage(
         download_dir,
         anchor_download="../anchor: output.mp4",
-        downloaded_filename="anchor output.mp4",
+        downloaded_filename="anchor- output.mp4",
         emit_download_event=False,
     )
-    context = FakeContext(page)
-    manager = FakePlaywrightManager()
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
-    extension_path = tmp_path / "extension-id" / "0.9.1_0"
-    extension_path.mkdir(parents=True)
-    clock = FakeClock()
-
-    with EdgeDownloader(
-        settings,
-        download_dir=download_dir,
-        minimum_file_size=10,
-        edge_path=edge,
-        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
-        playwright_factory=lambda: manager,
-        context_factory=lambda **kwargs: context,
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    ) as downloader:
-        result = downloader.download(_video())
+    result = _download_from_test_page(tmp_path, page)
 
     assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
-    assert not (download_dir / "anchor output.mp4").exists()
+    assert not (download_dir / "anchor- output.mp4").exists()
 
 
-def test_downloader_accepts_narrow_sanitized_title_candidate(tmp_path):
-    settings = _settings(tmp_path)
+@pytest.mark.parametrize("uniquify", ["", " (1)", " (2)"])
+def test_downloader_accepts_exact_extension_filename_and_uniquify(tmp_path, uniquify):
     download_dir = tmp_path / "downloads"
     page = DownloadPage(
         download_dir,
-        downloaded_filename="Daily market update.mp4",
+        downloaded_filename=f"Daily market update{uniquify}.mp4",
         emit_download_event=False,
     )
-    context = FakeContext(page)
-    manager = FakePlaywrightManager()
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
-    extension_path = tmp_path / "extension-id" / "0.9.1_0"
-    extension_path.mkdir(parents=True)
-    clock = FakeClock()
-
-    with EdgeDownloader(
-        settings,
-        download_dir=download_dir,
-        minimum_file_size=10,
-        edge_path=edge,
-        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
-        playwright_factory=lambda: manager,
-        context_factory=lambda **kwargs: context,
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    ) as downloader:
-        result = downloader.download(_video())
+    result = _download_from_test_page(tmp_path, page)
 
     assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
 
@@ -1087,25 +1181,9 @@ def test_downloader_format_failure_writes_diagnostics(tmp_path):
     settings = _settings(tmp_path)
     download_dir = tmp_path / "downloads"
     page = DownloadPage(download_dir, available=())
-    context = FakeContext(page)
-    manager = FakePlaywrightManager()
-    edge = tmp_path / "msedge.exe"
-    edge.write_bytes(b"edge")
-    extension_path = tmp_path / "extension-id" / "0.9.1_0"
-    extension_path.mkdir(parents=True)
 
-    with EdgeDownloader(
-        settings,
-        download_dir=download_dir,
-        minimum_file_size=10,
-        edge_path=edge,
-        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
-        playwright_factory=lambda: manager,
-        context_factory=lambda **kwargs: context,
-        edge_version_reader=lambda _: "Microsoft Edge 140.0",
-    ) as downloader:
-        with pytest.raises(DownloaderConfigError) as exc_info:
-            downloader.download(_video())
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        _download_from_test_page(tmp_path, page)
 
     assert exc_info.value.code == "format_unavailable"
     assert exc_info.value.retryable is False

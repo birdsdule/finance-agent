@@ -18,7 +18,7 @@ def test_automation_settings_defaults_match_approved_schedule_and_paths(tmp_path
     assert settings.runs_dir == settings.root / "runs"
     assert settings.logs_dir == settings.root / "logs"
     assert settings.diagnostics_dir == settings.root / "diagnostics"
-    assert settings.edge_profile_dir == settings.root / "edge-profile"
+    assert settings.chromium_profile_dir == settings.root / "chromium-profile"
     assert settings.edge_extension_id == "kdchaffofkjcknmfgaimnahkifbcipdf"
     assert settings.kol_id == "yt_blogger"
     assert settings.playlist_scan_limit == 10
@@ -189,7 +189,7 @@ def test_automation_relative_paths_use_explicit_stable_bases(tmp_path, monkeypat
         "DKOL_AUTOMATION_RUNS_DIR": "history/runs",
         "DKOL_AUTOMATION_LOGS_DIR": "history/logs",
         "DKOL_AUTOMATION_DIAGNOSTICS_DIR": "history/diagnostics",
-        "DKOL_AUTOMATION_EDGE_PROFILE_DIR": "browser/profile",
+        "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR": "browser/profile",
     }
 
     monkeypatch.chdir(first_cwd)
@@ -204,7 +204,18 @@ def test_automation_relative_paths_use_explicit_stable_bases(tmp_path, monkeypat
     assert first.runs_dir == expected_root / "history" / "runs"
     assert first.logs_dir == expected_root / "history" / "logs"
     assert first.diagnostics_dir == expected_root / "history" / "diagnostics"
-    assert first.edge_profile_dir == expected_root / "browser" / "profile"
+    assert first.chromium_profile_dir == expected_root / "browser" / "profile"
+
+
+def test_automation_legacy_edge_profile_override_remains_compatible(tmp_path):
+    settings = config.load_automation_settings(
+        {"DKOL_AUTOMATION_EDGE_PROFILE_DIR": "legacy-profile"},
+        project_root=tmp_path,
+    )
+
+    assert settings.chromium_profile_dir == (
+        tmp_path / "data" / "automation" / "legacy-profile"
+    )
 
 
 def test_automation_default_root_honors_relative_data_dir(tmp_path):
