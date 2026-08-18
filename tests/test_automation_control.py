@@ -28,6 +28,7 @@ from distillation_kol.automation.launch_handoff import (
     LAUNCH_STARTUP_GRACE_SECONDS,
     LAUNCH_TOKEN_ENV,
     LaunchMarker,
+    LaunchMarkerError,
     launch_marker_path,
     load_launch_marker,
     save_launch_marker,
@@ -374,3 +375,114 @@ def test_launch_failure_is_safe_and_keeps_diagnostic_log(tmp_path):
     assert len(logs) == 1
     assert logs[0].is_file()
     assert load_launch_marker(settings) is None
+
+
+@pytest.mark.parametrize(
+    "marker_error",
+    [
+        LaunchMarkerError("token=secret domain marker unavailable"),
+        OSError("token=secret filesystem marker unavailable"),
+    ],
+    ids=["domain-error", "unexpected-oserror"],
+)
+def test_marker_failure_stops_exact_child_before_next_launch(
+    tmp_path,
+    monkeypatch,
+    marker_error,
+):
+    settings = _settings(tmp_path)
+    real_save_launch_marker = control.save_launch_marker
+    save_lock = threading.Lock()
+    save_calls = 0
+    launch_lock = threading.Lock()
+    launch_calls = 0
+    log_handles = []
+    process_calls = []
+    shutdown_waiting = threading.Event()
+    release_shutdown = threading.Event()
+    child_killed = threading.Event()
+    second_started = threading.Event()
+    second_launcher_called = threading.Event()
+    second_launch_overlapped = []
+
+    class HungProcess:
+        pid = 4321
+
+        def terminate(self):
+            process_calls.append("terminate")
+
+        def wait(self, *, timeout):
+            process_calls.append(("wait", timeout))
+            if not child_killed.is_set():
+                shutdown_waiting.set()
+                release_shutdown.wait(timeout=2)
+                raise subprocess.TimeoutExpired("youtube-daily", timeout)
+            return 0
+
+        def kill(self):
+            process_calls.append("kill")
+            child_killed.set()
+
+    def launcher(args, **kwargs):
+        nonlocal launch_calls
+        with launch_lock:
+            launch_calls += 1
+            call_number = launch_calls
+        log_handles.append(kwargs["stdout"])
+        if call_number == 1:
+            return HungProcess()
+        second_launch_overlapped.append(not child_killed.is_set())
+        second_launcher_called.set()
+        return SimpleNamespace(pid=os.getpid())
+
+    def flaky_save(marker, launch_settings):
+        nonlocal save_calls
+        with save_lock:
+            save_calls += 1
+            call_number = save_calls
+        if call_number == 1:
+            raise marker_error
+        return real_save_launch_marker(marker, launch_settings)
+
+    monkeypatch.setattr(control, "save_launch_marker", flaky_save)
+
+    def launch_again():
+        second_started.set()
+        return control.launch_youtube_daily_process(
+            settings,
+            launcher=launcher,
+            working_directory=tmp_path,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(
+            control.launch_youtube_daily_process,
+            settings,
+            launcher=launcher,
+            working_directory=tmp_path,
+        )
+        assert shutdown_waiting.wait(timeout=2)
+        second = pool.submit(launch_again)
+        assert second_started.wait(timeout=2)
+        launched_during_shutdown = second_launcher_called.wait(timeout=0.1)
+        release_shutdown.set()
+        first_error = first.exception(timeout=5)
+        second_result = second.result(timeout=5)
+
+    assert isinstance(first_error, AutomationLaunchError)
+    assert "marker unavailable" in str(first_error)
+    assert "secret" not in str(first_error)
+    assert launched_during_shutdown is False
+    assert second_launch_overlapped == [False]
+    assert process_calls == [
+        "terminate",
+        ("wait", 5),
+        "kill",
+        ("wait", 5),
+    ]
+    assert all(handle.closed for handle in log_handles)
+    assert second_result.launched is True
+    assert second_result.pid == os.getpid()
+    marker = load_launch_marker(settings)
+    assert marker is not None
+    assert marker.child_pid == os.getpid()

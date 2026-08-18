@@ -44,6 +44,7 @@ _EXPECTED_LAUNCH_COMMAND = (
     "automate",
     "youtube-daily",
 )
+_CHILD_STOP_TIMEOUT_SECONDS = 5
 
 
 class AutomationLaunchError(RuntimeError):
@@ -278,12 +279,22 @@ def launch_youtube_daily_process(
                 ),
                 resolved,
             )
-        except LaunchMarkerError as exc:
+        except Exception as exc:
             _stop_unhanded_process(process)
-            _discard_launch_marker(resolved)
-            raise AutomationLaunchError(
+            cleanup_error: Exception | None = None
+            try:
+                remove_launch_marker(resolved)
+            except Exception as marker_cleanup_error:
+                cleanup_error = marker_cleanup_error
+            message = (
                 f"Cannot persist the automation launch handoff: {safe_error_message(exc)}"
-            ) from exc
+            )
+            if cleanup_error is not None:
+                message += (
+                    " Marker cleanup also failed: "
+                    f"{safe_error_message(cleanup_error)}"
+                )
+            raise AutomationLaunchError(message) from exc
         return AutomationLaunch(
             launched=True,
             pid=pid,
@@ -370,15 +381,33 @@ def _launch_marker_is_active(
 
 def _stop_unhanded_process(process: Any) -> None:
     terminate = getattr(process, "terminate", None)
-    if not callable(terminate):
-        return
-    try:
-        terminate()
-        wait = getattr(process, "wait", None)
-        if callable(wait):
-            wait(timeout=5)
-    except Exception:
-        return
+    if callable(terminate):
+        try:
+            terminate()
+        except Exception:
+            pass
+
+    wait = getattr(process, "wait", None)
+    if callable(wait):
+        try:
+            wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+        else:
+            return
+
+    kill = getattr(process, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except Exception:
+            pass
+
+    if callable(wait):
+        try:
+            wait(timeout=_CHILD_STOP_TIMEOUT_SECONDS)
+        except Exception:
+            pass
 
 
 def _pid_running(pid: int) -> bool:

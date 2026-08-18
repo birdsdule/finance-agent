@@ -12,6 +12,7 @@ from typing import Any
 
 from .. import config
 from ..file_lock import advisory_file_lock
+from .redaction import redact_credentials
 
 LAUNCH_MARKER_VERSION = 1
 LAUNCH_MARKER_NAME = ".youtube-daily-launch.json"
@@ -103,14 +104,16 @@ def load_launch_marker(
     settings: config.AutomationSettings,
 ) -> LaunchMarker | None:
     path = launch_marker_path(settings)
-    if not path.exists():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        return LaunchMarker.from_dict(payload)
+        marker_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+    except OSError as exc:
+        raise _filesystem_error("read", path, exc) from exc
+    try:
+        payload = json.loads(marker_text)
+        return LaunchMarker.from_dict(payload)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
         raise LaunchMarkerError(f"Cannot read automation launch marker {path}: {exc}") from exc
 
 
@@ -130,9 +133,7 @@ def remove_launch_marker(settings: config.AutomationSettings) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        raise LaunchMarkerError(
-            f"Cannot remove automation launch marker {path}: {exc}"
-        ) from exc
+        raise _filesystem_error("remove", path, exc) from exc
     return True
 
 
@@ -153,22 +154,80 @@ def clear_matching_launch_marker(
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    temporary: Path | None = None
+    operation = "create the parent directory for"
+    primary_error: BaseException | None = None
+    primary_cause: OSError | None = None
+    primary_traceback = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        operation = "open the temporary file for"
         with temporary.open("w", encoding="utf-8") as handle:
+            operation = "write the temporary file for"
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
+            operation = "flush the temporary file for"
             handle.flush()
+            operation = "synchronize the temporary file for"
             os.fsync(handle.fileno())
+            operation = "close the temporary file for"
+        operation = "publish"
         os.replace(temporary, path)
-    except OSError as exc:
-        raise LaunchMarkerError(f"Cannot write automation launch marker {path}: {exc}") from exc
-    finally:
+    except BaseException as exc:
+        primary_traceback = exc.__traceback__
+        if isinstance(exc, OSError):
+            primary_error = _filesystem_error(operation, path, exc)
+            primary_cause = exc
+        else:
+            primary_error = exc
+
+    cleanup_error: LaunchMarkerError | None = None
+    cleanup_cause: OSError | None = None
+    if temporary is not None:
         try:
             temporary.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            cleanup_error = _filesystem_error(
+                "clean up the temporary file for",
+                path,
+                exc,
+            )
+            cleanup_cause = exc
+
+    if primary_error is not None:
+        if cleanup_error is not None:
+            primary_error.add_note(f"Additional cleanup failure: {cleanup_error}")
+        if primary_cause is not None:
+            raise primary_error from primary_cause
+        raise primary_error.with_traceback(primary_traceback)
+    if cleanup_error is not None:
+        raise cleanup_error from cleanup_cause
+
+
+def _filesystem_error(
+    operation: str,
+    path: Path,
+    error: OSError,
+) -> LaunchMarkerError:
+    safe_path = _safe_context(path)
+    detail = _safe_context(error)
+    return LaunchMarkerError(
+        f"Cannot {operation} automation launch marker {safe_path}: {detail}"
+    )
+
+
+def _safe_context(value: object) -> str:
+    text = redact_credentials(str(value).strip() or type(value).__name__)
+    text = "".join(
+        character if character.isprintable() or character.isspace() else "?"
+        for character in text
+    )
+    return " ".join(text.split())[:1000]
 
 
 __all__ = [
