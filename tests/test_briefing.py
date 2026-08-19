@@ -32,6 +32,7 @@ def test_build_briefing_latest_day(tmp_path, monkeypatch):
     def fake_call(system, user, model=None, max_tokens=None):
         seen["system"] = system
         seen["user"] = user
+        seen["max_tokens"] = max_tokens
         return "## 📌 一句话概述\n大涨看多英伟达。"
 
     res = briefing.build_briefing("yt_blogger", call=fake_call)
@@ -40,6 +41,11 @@ def test_build_briefing_latest_day(tmp_path, monkeypatch):
     assert "英伟达" in res.text
     assert "看多英伟达" in seen["user"]      # that day's transcript fed to the model
     assert "旧的一期" not in seen["user"]     # older day excluded
+    assert "1200–1800" in seen["system"]
+    assert "## 📈 个股作战地图" in seen["system"]
+    assert "确认与失效" in seen["system"]
+    assert "年份、日期、百分比" in seen["system"]
+    assert seen["max_tokens"] == 3500
     assert res.video_urls == ["manual://yt_blogger/a.mp4"]
 
 
