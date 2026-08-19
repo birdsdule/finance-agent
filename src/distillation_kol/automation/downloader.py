@@ -1,4 +1,4 @@
-"""Playwright Chromium downloads backed by an installed Edge extension."""
+"""Playwright-driven Microsoft Edge downloads using its dedicated installed profile."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import uuid4
@@ -29,6 +30,8 @@ DEFAULT_MINIMUM_DOWNLOAD_BYTES = 1024 * 1024
 DEFAULT_DIAGNOSTIC_TEXT_CHARS = 16_384
 DOWNLOAD_POLL_INTERVAL_SECONDS = 1.0
 _MAX_FINALIZE_COLLISIONS = 10_000
+_EDGE_PROFILE_DIRECTORY = "Default"
+_EDGE_EXECUTABLE_NAME = "msedge.exe"
 
 _EXTENSION_VERSION_PATTERN = re.compile(
     r"(?P<version>\d+(?:\.\d+){0,3})(?:_(?P<revision>\d+))?"
@@ -128,23 +131,35 @@ class DownloadDiagnostic:
 def locate_edge_extension(
     extension_id: str,
     *,
+    profile_dir: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
     extension_root: str | Path | None = None,
 ) -> ExtensionInstallation:
-    """Locate and validate the highest installed version of the Edge extension."""
-    environment = os.environ if environ is None else environ
-    root = (
-        _default_extension_root(extension_id, environment)
-        if extension_root is None
-        else Path(extension_root)
-    )
+    """Locate the highest installed extension version in the dedicated Edge profile."""
+    del environ  # Retained for callers of the previous public signature.
+    if extension_root is None:
+        if profile_dir is None:
+            raise DownloaderConfigError(
+                "extension_not_installed",
+                "A dedicated Edge profile is required to locate the Video downloader "
+                "extension. Run `dkol automate setup-browser` to install it.",
+            )
+        root = (
+            Path(profile_dir)
+            / _EDGE_PROFILE_DIRECTORY
+            / "Extensions"
+            / extension_id
+        )
+    else:
+        root = Path(extension_root)
     if root.name.lower() != extension_id.lower() and (root / extension_id).is_dir():
         root = root / extension_id
     if not root.exists():
         raise DownloaderConfigError(
-            "extension_not_found",
-            "The Video downloader Edge extension is not installed in the Default profile. "
-            f"Expected {root}. Reinstall or enable extension {extension_id}.",
+            "extension_not_installed",
+            "The Video downloader extension is not installed in the dedicated Edge "
+            f"profile. Expected {root}. Run `dkol automate setup-browser`, install "
+            f"extension {extension_id} from Edge Add-ons, and close Edge before retrying.",
         )
     if root.name.lower() != extension_id.lower():
         raise DownloaderConfigError(
@@ -154,9 +169,10 @@ def locate_edge_extension(
         )
     if not root.is_dir():
         raise DownloaderConfigError(
-            "extension_not_found",
-            "The Video downloader Edge extension is not installed in the Default profile. "
-            f"Expected {root}. Reinstall or enable extension {extension_id}.",
+            "extension_not_installed",
+            "The Video downloader extension is not installed in the dedicated Edge "
+            f"profile. Expected {root}. Run `dkol automate setup-browser`, install "
+            f"extension {extension_id} from Edge Add-ons, and close Edge before retrying.",
         )
 
     version_directories: list[tuple[tuple[int, ...], Path]] = []
@@ -164,7 +180,7 @@ def locate_edge_extension(
         children = list(root.iterdir())
     except OSError as exc:
         raise DownloaderConfigError(
-            "extension_not_found",
+            "extension_unreadable",
             f"Cannot inspect the Video downloader extension directory {root}: {exc}",
         ) from exc
     for child in children:
@@ -175,9 +191,10 @@ def locate_edge_extension(
             version_directories.append((version_key, child))
     if not version_directories:
         raise DownloaderConfigError(
-            "extension_not_found",
+            "extension_not_installed",
             "No installed version directory was found for the Video downloader extension "
-            f"under {root}. Reinstall extension {extension_id}.",
+            f"under {root}. Run `dkol automate setup-browser` and install extension "
+            f"{extension_id} from Edge Add-ons.",
         )
 
     _, selected = max(version_directories, key=lambda item: item[0])
@@ -201,6 +218,50 @@ def locate_edge_extension(
         version=version,
         manifest=manifest,
     )
+
+
+def locate_microsoft_edge(
+    *,
+    environ: Mapping[str, str] | None = None,
+    app_paths_reader: Callable[[], Iterable[str | Path]] | None = None,
+) -> Path:
+    """Locate and validate the system Microsoft Edge executable."""
+    environment = os.environ if environ is None else environ
+    candidates: list[Path] = []
+    for variable in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
+        root = _environment_path(environment, variable)
+        if root is not None:
+            candidates.append(root / "Microsoft" / "Edge" / "Application" / _EDGE_EXECUTABLE_NAME)
+    reader = _read_edge_app_paths if app_paths_reader is None else app_paths_reader
+    try:
+        candidates.extend(Path(path) for path in reader())
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    checked: list[str] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        identity = os.path.normcase(str(resolved))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        checked.append(str(resolved))
+        if _is_valid_edge_executable(resolved):
+            return resolved
+    searched = ", ".join(checked) or "standard Program Files and App Paths locations"
+    raise DownloaderConfigError(
+        "edge_not_installed",
+        "Microsoft Edge could not be located. Install the system Microsoft Edge browser "
+        f"and verify msedge.exe is registered. Checked: {searched}.",
+    )
+
+
+def _is_valid_edge_executable(path: Path) -> bool:
+    return path.name.casefold() == _EDGE_EXECUTABLE_NAME and path.is_file()
 
 
 def sanitize_windows_title(title: str, *, max_length: int = 100) -> str:
@@ -461,9 +522,9 @@ def youtube_bot_gate_visible(page: Any) -> bool:
 def _youtube_auth_required_error() -> DownloaderConfigError:
     return DownloaderConfigError(
         "youtube_auth_required",
-        "YouTube requires a one-time sign-in in the dedicated automation Chromium "
-        "profile. Run `dkol automate setup-browser`, complete the visible browser "
-        "challenge, and then retry the daily automation.",
+        "YouTube requires a one-time sign-in in the dedicated automation Edge profile. "
+        "Run `dkol automate setup-browser`, sign in using the normal Edge window, close "
+        "Edge, and then retry verification or the daily automation.",
     )
 
 
@@ -473,8 +534,9 @@ def write_download_diagnostic(
     diagnostics_dir: str | Path,
     video_id: str,
     error: BaseException,
-    chromium_version: str,
+    browser_version: str | None = None,
     extension_version: str,
+    chromium_version: str | None = None,
     max_text_chars: int = DEFAULT_DIAGNOSTIC_TEXT_CHARS,
     now: datetime | None = None,
 ) -> DownloadDiagnostic:
@@ -504,7 +566,7 @@ def write_download_diagnostic(
     context = _redact_sensitive_text(
         f"Timestamp: {timestamp.isoformat()}\n"
         f"Video ID: {safe_video_id}\n"
-        f"Chromium version: {chromium_version or 'unknown'}\n"
+        f"Microsoft Edge version: {browser_version or chromium_version or 'unknown'}\n"
         f"Extension version: {extension_version or 'unknown'}\n"
         f"Current URL: {_safe_page_url(page)}"
     )
@@ -540,8 +602,8 @@ def write_download_diagnostic(
     )
 
 
-class ChromiumExtensionDownloader:
-    """Context-managed Playwright Chromium instance with the installed extension."""
+class EdgeProfileDownloader:
+    """Context-managed system Edge instance using its dedicated installed profile."""
 
     def __init__(
         self,
@@ -554,6 +616,9 @@ class ChromiumExtensionDownloader:
         playwright_factory: Callable[[], Any] | None = None,
         context_factory: Callable[..., Any] | None = None,
         page_factory: Callable[[Any], Any] | None = None,
+        edge_executable: str | Path | None = None,
+        edge_locator: Callable[..., Path] = locate_microsoft_edge,
+        profile_lock_checker: Callable[[Path], bool] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         wait: Callable[[float], None] | None = None,
     ) -> None:
@@ -573,52 +638,75 @@ class ChromiumExtensionDownloader:
         self._playwright_factory = playwright_factory or _sync_playwright_factory
         self._context_factory = context_factory
         self._page_factory = page_factory or (lambda context: context.new_page())
+        self.edge_executable = (
+            None
+            if edge_executable is None
+            else Path(edge_executable).expanduser().resolve()
+        )
+        if self.edge_executable is not None and not _is_valid_edge_executable(
+            self.edge_executable
+        ):
+            raise DownloaderConfigError(
+                "edge_not_installed",
+                f"The configured Microsoft Edge executable is invalid: {self.edge_executable}",
+            )
+        self._edge_locator = edge_locator
+        self._profile_lock_checker = profile_lock_checker or edge_profile_is_locked
         self._monotonic = monotonic
         self._wait = wait
         self._playwright_manager: Any | None = None
         self._playwright: Any | None = None
         self.context: Any | None = None
-        self.chromium_version = "unknown"
+        self.browser_version = "unknown"
 
-    def __enter__(self) -> ChromiumExtensionDownloader:
+    @property
+    def chromium_version(self) -> str:
+        """Deprecated diagnostic alias for ``browser_version``."""
+        return self.browser_version
+
+    def __enter__(self) -> EdgeProfileDownloader:
         if self.context is not None:
-            raise RuntimeError("ChromiumExtensionDownloader is already running")
+            raise RuntimeError("EdgeProfileDownloader is already running")
         _ensure_profile_isolated(
-            self.settings.chromium_profile_dir,
+            self.settings.edge_profile_dir,
             None,
             self.environ,
         )
+        if self._profile_lock_checker(self.settings.edge_profile_dir):
+            raise DownloaderConfigError(
+                "edge_profile_in_use",
+                "The dedicated Edge profile is open. Close the setup Edge window before "
+                "running verification or daily automation.",
+            )
+        self.edge_executable = self.edge_executable or self._edge_locator(
+            environ=self.environ
+        )
         self.extension = self.extension or locate_edge_extension(
             self.settings.edge_extension_id,
-            environ=self.environ,
-        )
-        _ensure_profile_isolated(
-            self.settings.chromium_profile_dir,
-            self.extension.path,
-            self.environ,
+            profile_dir=self.settings.edge_profile_dir,
         )
         try:
-            self.settings.chromium_profile_dir.mkdir(parents=True, exist_ok=True)
+            self.settings.edge_profile_dir.mkdir(parents=True, exist_ok=True)
             self.download_dir.mkdir(parents=True, exist_ok=True)
             self.settings.diagnostics_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise DownloaderConfigError(
                 "automation_directory_unavailable",
-                "Cannot create the isolated Chromium profile, download, or diagnostics "
+                "Cannot create the dedicated Edge profile, download, or diagnostics "
                 f"directory: {exc}",
             ) from exc
         _ensure_directory_writable(self.download_dir)
 
         launch_options = {
-            "user_data_dir": str(self.settings.chromium_profile_dir),
+            "user_data_dir": str(self.settings.edge_profile_dir),
+            "executable_path": str(self.edge_executable),
             "headless": False,
             "args": [
-                f"--disable-extensions-except={self.extension.path}",
-                f"--load-extension={self.extension.path}",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-default-apps",
             ],
+            "ignore_default_args": ["--disable-extensions"],
             "accept_downloads": True,
             "downloads_path": str(self.download_dir),
         }
@@ -627,7 +715,6 @@ class ChromiumExtensionDownloader:
             self._playwright = self._playwright_manager.start()
             launcher = self._context_factory
             if launcher is None:
-                _ensure_playwright_chromium_available(self._playwright.chromium)
                 launcher = self._playwright.chromium.launch_persistent_context
             self.context = launcher(**launch_options)
             _wait_for_extension_service_worker(
@@ -635,7 +722,7 @@ class ChromiumExtensionDownloader:
                 self.settings.edge_extension_id,
                 timeout_ms=self.settings.selector_wait_seconds * 1000,
             )
-            self.chromium_version = _read_context_browser_version(self.context)
+            self.browser_version = _read_context_browser_version(self.context)
         except DownloaderError:
             self._close_context()
             self._stop_playwright()
@@ -645,10 +732,10 @@ class ChromiumExtensionDownloader:
             self._stop_playwright()
             raise DownloaderConfigError(
                 "browser_start_failed",
-                "Playwright-managed Chromium could not start with the isolated automation "
-                "profile and Video downloader extension. Run "
-                "`python -m playwright install chromium`, close any Chromium process using "
-                f"that profile, and verify the extension remains compatible: {exc}",
+                "Playwright could not start system Microsoft Edge with the dedicated "
+                "automation profile and its installed Video downloader extension. Close "
+                "Edge, run `dkol automate setup-browser --verify`, and retry: "
+                f"{exc}",
             ) from exc
         return self
 
@@ -665,7 +752,7 @@ class ChromiumExtensionDownloader:
         if close_error is not None and exc_type is None:
             raise DownloaderRetryableError(
                 "browser_close_failed",
-                f"The automation Chromium context could not close cleanly: {close_error}",
+                f"The automation Edge context could not close cleanly: {close_error}",
             ) from close_error
         return False
 
@@ -680,7 +767,7 @@ class ChromiumExtensionDownloader:
             return existing
         if self.context is None or self.extension is None:
             raise RuntimeError(
-                "ChromiumExtensionDownloader must be entered before downloading"
+                "EdgeProfileDownloader must be entered before downloading"
             )
 
         page: Any | None = None
@@ -827,7 +914,7 @@ class ChromiumExtensionDownloader:
                 diagnostics_dir=self.settings.diagnostics_dir,
                 video_id=video.video_id,
                 error=error,
-                chromium_version=self.chromium_version,
+                browser_version=self.browser_version,
                 extension_version=self.extension.version if self.extension else "unknown",
             )
 
@@ -859,7 +946,9 @@ class ChromiumExtensionDownloader:
                     stop()
 
 
-EdgeDownloader = ChromiumExtensionDownloader
+# Compatibility aliases for callers created before the Edge profile architecture.
+ChromiumExtensionDownloader = EdgeProfileDownloader
+EdgeDownloader = EdgeProfileDownloader
 
 
 def download_video(
@@ -887,7 +976,7 @@ def download_video(
     if existing is not None:
         return existing
     options["download_dir"] = download_dir
-    with ChromiumExtensionDownloader(resolved, **options) as downloader:
+    with EdgeProfileDownloader(resolved, **options) as downloader:
         return downloader.download(video)
 
 
@@ -906,26 +995,36 @@ def _environment_path(
     return Path(value) if value.strip() else None
 
 
-def _default_extension_root(
-    extension_id: str,
-    environment: Mapping[str, str],
-) -> Path:
-    local_app_data = _environment_path(environment, "LOCALAPPDATA")
-    if local_app_data is None:
-        raise DownloaderConfigError(
-            "extension_not_found",
-            "LOCALAPPDATA is unavailable, so the installed Edge extension directory "
-            f"for {extension_id} cannot be located.",
-        )
-    return (
-        local_app_data
-        / "Microsoft"
-        / "Edge"
-        / "User Data"
-        / "Default"
-        / "Extensions"
-        / extension_id
-    )
+def _read_edge_app_paths() -> tuple[Path, ...]:
+    if os.name != "nt":
+        return ()
+    try:
+        import winreg
+    except ImportError:
+        return ()
+
+    subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"
+    paths: list[Path] = []
+    views = [0]
+    for name in ("KEY_WOW64_64KEY", "KEY_WOW64_32KEY"):
+        view = getattr(winreg, name, 0)
+        if view not in views:
+            views.append(view)
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in views:
+            try:
+                with winreg.OpenKey(
+                    hive,
+                    subkey,
+                    0,
+                    winreg.KEY_READ | view,
+                ) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+            except OSError:
+                continue
+            if isinstance(value, str) and value.strip():
+                paths.append(Path(value))
+    return tuple(paths)
 
 
 def _extension_directory_version_key(name: str) -> tuple[int, ...] | None:
@@ -968,13 +1067,6 @@ def _validate_extension_manifest(
             "extension_incompatible",
             "The installed Video downloader extension is not Manifest V3. "
             "Install a compatible current version.",
-        )
-    key = manifest.get("key")
-    if not isinstance(key, str) or not key.strip():
-        raise DownloaderConfigError(
-            "extension_incompatible",
-            "The installed Video downloader manifest has no key, so Chromium cannot "
-            "preserve the configured unpacked extension ID.",
         )
     background = manifest.get("background")
     service_worker = (
@@ -1125,7 +1217,7 @@ def _ensure_profile_isolated(
         if _paths_overlap(profile, protected_path):
             raise DownloaderConfigError(
                 "profile_not_isolated",
-                "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR must be an independent automation "
+                "DKOL_AUTOMATION_EDGE_PROFILE_DIR must be an independent automation "
                 f"profile and cannot overlap the {label}: {protected_path}",
             )
 
@@ -1154,26 +1246,70 @@ def _sync_playwright_factory() -> Any:
         raise DownloaderConfigError(
             "playwright_missing",
             "Playwright is not installed. Install the project automation extra before "
-            "running the Chromium extension downloader.",
+            "running the Edge profile downloader.",
         ) from exc
     return sync_playwright()
 
 
-def _ensure_playwright_chromium_available(browser_type: Any) -> None:
+def edge_profile_is_locked(profile_dir: str | Path) -> bool:
+    """Return whether an Edge process holds the dedicated profile lock."""
+    root = Path(profile_dir)
+    for name in ("lockfile", "SingletonLock"):
+        marker = root / name
+        if not marker.exists():
+            continue
+        if _windows_file_is_locked(marker):
+            return True
+    return False
+
+
+def ensure_edge_profile_isolated(
+    profile_dir: str | Path,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Reject the user's normal Edge user-data tree as an automation profile."""
+    _ensure_profile_isolated(
+        Path(profile_dir),
+        None,
+        os.environ if environ is None else environ,
+    )
+
+
+def _windows_file_is_locked(path: Path) -> bool:
+    if os.name != "nt":
+        return False
     try:
-        executable = Path(browser_type.executable_path)
-    except Exception as exc:
-        raise DownloaderConfigError(
-            "chromium_not_installed",
-            "Playwright could not resolve its managed Chromium executable. Run "
-            "`python -m playwright install chromium`.",
-        ) from exc
-    if not executable.is_file():
-        raise DownloaderConfigError(
-            "chromium_not_installed",
-            "The Playwright-managed Chromium executable is missing at "
-            f"{executable}. Run `python -m playwright install chromium`.",
+        import ctypes
+        from ctypes import wintypes
+
+        create_file = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+        create_file.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
         )
+        create_file.restype = wintypes.HANDLE
+        handle = create_file(
+            str(path),
+            0x80000000,
+            0,
+            None,
+            3,
+            0x80,
+            None,
+        )
+        invalid_handle = wintypes.HANDLE(-1).value
+        if handle == invalid_handle:
+            return ctypes.get_last_error() in {5, 32, 33}
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(handle)
+    except Exception:
+        return True
+    return False
 
 
 def _wait_for_extension_service_worker(
@@ -1196,6 +1332,13 @@ def _wait_for_extension_service_worker(
         for worker in context.service_workers:
             if matches(worker):
                 return worker
+    registered_url = _registered_edge_extension_worker_url(
+        context,
+        extension_id,
+        timeout_ms=min(timeout_ms, 10_000),
+    )
+    if registered_url is not None:
+        return SimpleNamespace(url=registered_url)
     try:
         worker = context.wait_for_event(
             "serviceworker",
@@ -1204,18 +1347,82 @@ def _wait_for_extension_service_worker(
         )
     except Exception as exc:
         raise DownloaderConfigError(
-            "extension_not_loaded",
-            "Playwright-managed Chromium did not load the configured Manifest V3 "
-            f"extension {extension_id} within {timeout_ms} ms. Verify the installed Edge "
-            "extension manifest key and run with the compatible bundled Chromium.",
+            "extension_not_installed",
+            "System Microsoft Edge did not expose the configured extension service worker "
+            f"chrome-extension://{extension_id}/... within {timeout_ms} ms. Run "
+            "`dkol automate setup-browser`, install or enable the extension in that "
+            "dedicated profile, close Edge, and retry verification.",
         ) from exc
     if not matches(worker):
         raise DownloaderConfigError(
-            "extension_not_loaded",
-            "Playwright-managed Chromium emitted a service worker, but it did not belong "
-            f"to configured extension {extension_id}.",
+            "extension_not_installed",
+            "System Microsoft Edge exposed an extension service worker, but it did not "
+            f"belong to configured extension {extension_id}. Run "
+            "`dkol automate setup-browser` and verify the dedicated profile installation.",
         )
     return worker
+
+
+def _registered_edge_extension_worker_url(
+    context: Any,
+    extension_id: str,
+    *,
+    timeout_ms: int,
+) -> str | None:
+    page: Any | None = None
+    script = """
+    extensionId => {
+        const visit = root => {
+            for (const element of root.querySelectorAll("*")) {
+                if (element.tagName === "EXTENSION-CARD") {
+                    const data = element.data || element._data || {};
+                    if (data.id === extensionId && data.enabled !== false) {
+                        for (const view of data.views || []) {
+                            if (
+                                view.type === "EXTENSION_SERVICE_WORKER_BACKGROUND"
+                                && typeof view.url === "string"
+                            ) {
+                                return view.url;
+                            }
+                        }
+                    }
+                }
+                if (element.shadowRoot) {
+                    const found = visit(element.shadowRoot);
+                    if (found) {
+                        return found;
+                    }
+                }
+            }
+            return null;
+        };
+        return visit(document);
+    }
+    """
+    try:
+        page = context.new_page()
+        page.goto(
+            "edge://extensions",
+            wait_until="domcontentloaded",
+            timeout=timeout_ms,
+        )
+        page.wait_for_function(script, arg=extension_id, timeout=timeout_ms)
+        worker_url = page.evaluate(script, extension_id)
+        if not isinstance(worker_url, str):
+            return None
+        parsed = urlparse(worker_url)
+        if (
+            parsed.scheme == "chrome-extension"
+            and parsed.netloc.casefold() == extension_id.casefold()
+        ):
+            return worker_url
+    except Exception:
+        return None
+    finally:
+        if page is not None:
+            with suppress(Exception):
+                page.close()
+    return None
 
 
 def _read_context_browser_version(context: Any) -> str:
@@ -1677,6 +1884,7 @@ def _redact_sensitive_text(value: str) -> str:
 __all__ = [
     "ChromiumExtensionDownloader",
     "DEFAULT_MINIMUM_DOWNLOAD_BYTES",
+    "EdgeProfileDownloader",
     "ITAG_18_SELECTOR",
     "ITAG_22_SELECTOR",
     "YTDL_BUTTON_SELECTOR",
@@ -1690,9 +1898,12 @@ __all__ = [
     "ExtensionInstallation",
     "FileSnapshot",
     "download_video",
+    "edge_profile_is_locked",
+    "ensure_edge_profile_isolated",
     "extension_download_filename",
     "find_existing_download",
     "locate_edge_extension",
+    "locate_microsoft_edge",
     "poll_for_completed_download",
     "sanitize_windows_title",
     "select_download_format",

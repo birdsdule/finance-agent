@@ -252,7 +252,7 @@ def _install_fakes(monkeypatch, tmp_path, entries, *, failures=None):
 
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: downloader,
     )
     monkeypatch.setattr(daily, "discover_playlist_videos", discover)
@@ -299,7 +299,7 @@ def test_lock_already_held_returns_without_browser_or_state(monkeypatch, tmp_pat
     monkeypatch.setattr(daily, "advisory_file_lock", held_lock)
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start"),
     )
 
@@ -437,7 +437,7 @@ def test_run_log_and_marker_exist_before_browser_work(monkeypatch, tmp_path):
         observed.append((logs, markers, logs[0].read_text(encoding="utf-8")))
         return downloader
 
-    monkeypatch.setattr(daily, "ChromiumExtensionDownloader", inspect_started_artifacts)
+    monkeypatch.setattr(daily, "EdgeProfileDownloader", inspect_started_artifacts)
 
     result = _run(settings, imports)
 
@@ -479,7 +479,7 @@ def test_dry_run_discovers_sync_page_inside_running_event_loop(monkeypatch, tmp_
     downloader.context.new_page = lambda: page
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: downloader,
     )
 
@@ -629,7 +629,7 @@ def test_plain_downloaded_record_imports_before_failing_browser_factory(
     monkeypatch.setattr(daily, "discover_playlist_videos", fail_discovery)
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start"),
     )
 
@@ -665,7 +665,7 @@ def test_browser_close_failure_leaves_download_for_prebrowser_import(
     downloader.exit_error = None
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not restart"),
     )
 
@@ -680,7 +680,7 @@ def test_browser_close_failure_leaves_download_for_prebrowser_import(
     imports.jobs["job-1"]["finished_at"] = "2026-08-18T01:00:00+00:00"
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: downloader,
     )
 
@@ -1165,7 +1165,7 @@ def test_pending_import_retry_absent_from_playlist_skips_browser_and_redownload(
     downloader, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start for an import-only retry"),
     )
 
@@ -1341,7 +1341,7 @@ def test_pending_import_retry_batches_other_persisted_downloads(
     _, imports, _ = _install_fakes(monkeypatch, tmp_path, [])
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start for persisted imports"),
     )
 
@@ -1395,9 +1395,9 @@ def test_pending_import_retry_precedes_unrelated_pending_download_and_browser(
 
     def unavailable_browser(settings):
         browser_factory_calls.append(settings)
-        raise RuntimeError("Chromium unavailable")
+        raise RuntimeError("Edge unavailable")
 
-    monkeypatch.setattr(daily, "ChromiumExtensionDownloader", unavailable_browser)
+    monkeypatch.setattr(daily, "EdgeProfileDownloader", unavailable_browser)
 
     result = _run(settings, imports)
 
@@ -1439,7 +1439,7 @@ def test_pending_import_retry_attaches_refreshed_matching_active_job(
     imports.active_value = imports.jobs["replacement-job"]
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start for an import-only retry"),
     )
 
@@ -2122,7 +2122,7 @@ def test_marker_creation_failure_is_explicit_and_skips_browser(monkeypatch, tmp_
     monkeypatch.setattr(daily, "save_in_progress_run_record", fail_marker_creation)
     monkeypatch.setattr(
         daily,
-        "ChromiumExtensionDownloader",
+        "EdgeProfileDownloader",
         lambda settings: pytest.fail("browser must not start without a marker"),
     )
 

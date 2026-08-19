@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from . import config
 from .store import Store
@@ -300,6 +301,7 @@ def cmd_automate_setup_browser(args: argparse.Namespace) -> int:
     """Open the dedicated profile for a one-time interactive YouTube sign-in."""
     from .automation import (
         AutomationBrowserSetupError,
+        AutomationBrowserSetupStatus,
         DownloaderError,
         safe_error_message,
         setup_automation_browser,
@@ -310,6 +312,7 @@ def cmd_automate_setup_browser(args: argparse.Namespace) -> int:
         result = setup_automation_browser(
             settings,
             timeout_seconds=args.timeout_minutes * 60,
+            verify_only=args.verify,
         )
     except config.AutomationConfigError as exc:
         print(
@@ -327,11 +330,39 @@ def cmd_automate_setup_browser(args: argparse.Namespace) -> int:
         print("setup-browser: unexpected failure", file=sys.stderr)
         return 1
 
+    if result.status == AutomationBrowserSetupStatus.READY:
+        print(
+            "setup-browser: ready "
+            f"video={result.video_id} title={_inline(result.title)} "
+            f"extension={result.extension_version or 'unknown'}"
+        )
+        return 0
+    if result.status == AutomationBrowserSetupStatus.PROFILE_LOCKED:
+        print(
+            "setup-browser: setup window active; close the dedicated Edge window "
+            "before verification."
+        )
+        _print_browser_setup_instructions(result.profile_dir)
+        return 1 if args.verify else 0
+
     print(
-        "setup-browser: ready "
-        f"video={result.video_id} title={_inline(result.title)}"
+        "setup-browser: launched normal Microsoft Edge "
+        f"pid={result.process_id or '-'} reason={result.reason_code or 'setup_required'}"
     )
+    _print_browser_setup_instructions(result.profile_dir)
     return 0
+
+
+def _print_browser_setup_instructions(profile_dir: Path | None) -> None:
+    print(f"profile={profile_dir or '-'}")
+    print("1. Install the Video downloader extension from the opened Edge Add-ons page.")
+    print("2. Sign in to YouTube in this dedicated Edge profile.")
+    print("3. Open the video and confirm DOWNLOAD AS and at least one format link appear.")
+    print("4. Close every window using this dedicated Edge profile.")
+    print(
+        "5. Run `dkol automate setup-browser` again, or add `--verify`, "
+        "to confirm readiness."
+    )
 
 
 def cmd_automate_install_task(args: argparse.Namespace) -> int:
@@ -567,14 +598,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     setup_browser = automate.add_parser(
         "setup-browser",
-        help="complete the one-time YouTube sign-in in the dedicated browser profile",
+        help="set up or verify the dedicated store-installed Edge profile",
+    )
+    setup_browser.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify the closed dedicated Edge profile without opening a setup window",
     )
     setup_browser.add_argument(
         "--timeout-minutes",
         type=_positive_cli_int,
-        default=10,
+        default=2,
         metavar="N",
-        help="maximum visible-browser setup wait (default: 10)",
+        help="maximum Playwright verification wait (default: 2)",
     )
     setup_browser.set_defaults(func=cmd_automate_setup_browser)
 

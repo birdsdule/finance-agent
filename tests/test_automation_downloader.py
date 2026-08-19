@@ -16,11 +16,13 @@ from distillation_kol.automation.downloader import (
     DownloaderErrorCategory,
     DownloaderRetryableError,
     EdgeDownloader,
+    EdgeProfileDownloader,
     ExtensionInstallation,
     download_video,
     extension_download_filename,
     find_existing_download,
     locate_edge_extension,
+    locate_microsoft_edge,
     poll_for_completed_download,
     sanitize_windows_title,
     select_download_format,
@@ -51,6 +53,13 @@ def _video(title="Daily: market / update"):
         url=f"https://www.youtube.com/watch?v={VIDEO_ID}&list=ignored",
         position=0,
     )
+
+
+def _edge_executable(tmp_path):
+    executable = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.write_bytes(b"edge")
+    return executable
 
 
 def _write_manifest(
@@ -86,7 +95,8 @@ def _write_manifest(
 
 
 def test_edge_downloader_remains_a_compatibility_alias():
-    assert EdgeDownloader is ChromiumExtensionDownloader
+    assert EdgeDownloader is EdgeProfileDownloader
+    assert ChromiumExtensionDownloader is EdgeProfileDownloader
 
 
 def test_extension_selects_highest_numeric_version(tmp_path):
@@ -104,6 +114,61 @@ def test_extension_selects_highest_numeric_version(tmp_path):
     assert installation.path == extension_root / "0.10.0_0"
     assert installation.version == "0.10.0"
     assert installation.manifest["manifest_version"] == 3
+
+
+def test_extension_is_discovered_only_in_dedicated_edge_profile(tmp_path):
+    extension_id = "abcdefghijklmnopabcdefghijklmnop"
+    profile_dir = tmp_path / "edge-profile"
+    version_dir = profile_dir / "Default" / "Extensions" / extension_id / "0.9.1_0"
+    _write_manifest(version_dir, version="0.9.1")
+
+    installation = locate_edge_extension(extension_id, profile_dir=profile_dir)
+
+    assert installation.path == version_dir
+    assert installation.version == "0.9.1"
+
+
+def test_edge_locator_prefers_valid_standard_program_files_install(tmp_path):
+    program_files = tmp_path / "Program Files (x86)"
+    executable = (
+        program_files / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    )
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"edge")
+
+    located = locate_microsoft_edge(
+        environ={"ProgramFiles(x86)": str(program_files)},
+        app_paths_reader=lambda: (),
+    )
+
+    assert located == executable.resolve()
+
+
+def test_edge_locator_uses_valid_app_paths_and_rejects_wrong_binary_name(tmp_path):
+    wrong = tmp_path / "browser.exe"
+    wrong.write_bytes(b"wrong")
+    executable = tmp_path / "registered" / "msedge.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"edge")
+
+    located = locate_microsoft_edge(
+        environ={},
+        app_paths_reader=lambda: (wrong, executable),
+    )
+
+    assert located == executable.resolve()
+
+
+def test_edge_locator_reports_missing_system_edge(tmp_path):
+    missing = tmp_path / "missing" / "msedge.exe"
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        locate_microsoft_edge(
+            environ={},
+            app_paths_reader=lambda: (missing,),
+        )
+
+    assert exc_info.value.code == "edge_not_installed"
 
 
 @pytest.mark.parametrize(
@@ -150,36 +215,37 @@ def test_extension_rejects_manifest_version_that_does_not_match_directory(tmp_pa
     assert "directory" in str(exc_info.value)
 
 
-@pytest.mark.parametrize(
-    ("mutation", "expected"),
-    [
-        (lambda manifest: manifest.pop("key"), "manifest has no key"),
-        (
-            lambda manifest: manifest.update(
-                {"background": {"service_worker": "missing.js"}}
-            ),
-            "service worker",
-        ),
-    ],
-)
-def test_extension_requires_stable_key_and_background_service_worker(
-    tmp_path,
-    mutation,
-    expected,
-):
+def test_store_installed_extension_does_not_require_manifest_key(tmp_path):
     extension_id = "abcdefghijklmnopabcdefghijklmnop"
     version_dir = tmp_path / extension_id / "1.0.0_0"
     _write_manifest(version_dir, version="1.0.0")
     manifest_path = version_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    mutation(manifest)
+    manifest.pop("key")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    installation = locate_edge_extension(
+        extension_id,
+        extension_root=version_dir.parent,
+    )
+
+    assert installation.version == "1.0.0"
+
+
+def test_extension_requires_background_service_worker(tmp_path):
+    extension_id = "abcdefghijklmnopabcdefghijklmnop"
+    version_dir = tmp_path / extension_id / "1.0.0_0"
+    _write_manifest(version_dir, version="1.0.0")
+    manifest_path = version_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["background"] = {"service_worker": "missing.js"}
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     with pytest.raises(DownloaderConfigError) as exc_info:
         locate_edge_extension(extension_id, extension_root=version_dir.parent)
 
     assert exc_info.value.code == "extension_incompatible"
-    assert expected in str(exc_info.value)
+    assert "service worker" in str(exc_info.value)
 
 
 def test_extension_missing_is_explicit_configuration_error(tmp_path):
@@ -189,8 +255,8 @@ def test_extension_missing_is_explicit_configuration_error(tmp_path):
             extension_root=tmp_path / "missing",
         )
 
-    assert exc_info.value.code == "extension_not_found"
-    assert "reinstall" in str(exc_info.value).lower()
+    assert exc_info.value.code == "extension_not_installed"
+    assert "setup-browser" in str(exc_info.value)
 
 
 def test_windows_title_sanitization_removes_invalid_and_reserved_names():
@@ -616,7 +682,7 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
         diagnostics_dir=tmp_path,
         video_id=VIDEO_ID,
         error=RuntimeError("Authorization: Bearer bearer-secret token=query-secret"),
-        chromium_version="Chromium 151.0",
+        browser_version="Edge 151.0",
         extension_version="0.9.1",
         max_text_chars=700,
     )
@@ -624,7 +690,7 @@ def test_diagnostic_is_bounded_and_redacts_secrets_and_signed_urls(tmp_path):
     text = artifacts.text_path.read_text(encoding="utf-8")
     assert artifacts.screenshot_path.is_file()
     assert len(text) <= 700
-    assert "Chromium 151.0" in text
+    assert "Microsoft Edge version: Edge 151.0" in text
     assert "0.9.1" in text
     assert VIDEO_ID in text
     assert f"https://www.youtube.com/watch?v={VIDEO_ID}" in text
@@ -685,7 +751,7 @@ def test_diagnostic_long_error_cannot_displace_dom_structure(tmp_path):
         diagnostics_dir=tmp_path,
         video_id=VIDEO_ID,
         error=RuntimeError("very-long-error-" * 2_000),
-        chromium_version="Chromium 151.0",
+        browser_version="Edge 151.0",
         extension_version="0.9.1",
         max_text_chars=700,
     )
@@ -785,8 +851,9 @@ class FakeDownload:
         self.cancel_calls += 1
 
 
-def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_path):
+def test_context_uses_system_edge_profile_without_extension_sideload_flags(tmp_path):
     settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     extension = ExtensionInstallation(
@@ -803,24 +870,26 @@ def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_p
         launch_options.update(kwargs)
         return context
 
-    with ChromiumExtensionDownloader(
+    with EdgeProfileDownloader(
         settings,
         download_dir=download_dir,
         extension=extension,
+        edge_executable=edge_executable,
         playwright_factory=lambda: manager,
         context_factory=context_factory,
     ) as downloader:
         assert downloader.context is context
-        assert downloader.chromium_version == "151.0.0.0"
+        assert downloader.browser_version == "151.0.0.0"
 
-    assert launch_options["user_data_dir"] == str(settings.chromium_profile_dir)
+    assert launch_options["user_data_dir"] == str(settings.edge_profile_dir)
+    assert launch_options["executable_path"] == str(edge_executable.resolve())
     assert launch_options["headless"] is False
-    assert "executable_path" not in launch_options
     assert "channel" not in launch_options
     assert launch_options["accept_downloads"] is True
     assert launch_options["downloads_path"] == str(download_dir)
-    assert f"--disable-extensions-except={extension_path}" in launch_options["args"]
-    assert f"--load-extension={extension_path}" in launch_options["args"]
+    assert launch_options["ignore_default_args"] == ["--disable-extensions"]
+    assert not any("load-extension" in arg for arg in launch_options["args"])
+    assert not any("disable-extensions-except" in arg for arg in launch_options["args"])
     assert "--no-first-run" in launch_options["args"]
     assert "--no-default-browser-check" in launch_options["args"]
     assert context.closed is True
@@ -829,6 +898,7 @@ def test_context_uses_isolated_profile_extension_args_downloads_and_closes(tmp_p
 
 def test_context_waits_for_configured_extension_service_worker(tmp_path):
     settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     manager = FakePlaywrightManager()
@@ -840,10 +910,11 @@ def test_context_waits_for_configured_extension_service_worker(tmp_path):
     )
     context = FakeContext(service_workers=[], waited_worker=worker)
 
-    with ChromiumExtensionDownloader(
+    with EdgeProfileDownloader(
         settings,
         download_dir=tmp_path / "downloads",
         extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        edge_executable=edge_executable,
         playwright_factory=lambda: manager,
         context_factory=lambda **kwargs: context,
     ):
@@ -854,8 +925,87 @@ def test_context_waits_for_configured_extension_service_worker(tmp_path):
     assert options["timeout"] == settings.selector_wait_seconds * 1000
 
 
+class FakeExtensionManagementPage:
+    def __init__(self, worker_url):
+        self.worker_url = worker_url
+        self.goto_call = None
+        self.wait_for_function_calls = []
+        self.closed = False
+
+    def goto(self, url, **kwargs):
+        self.goto_call = (url, kwargs)
+
+    def wait_for_function(self, script, *, arg, **kwargs):
+        self.wait_for_function_calls.append((script, arg, kwargs))
+
+    def evaluate(self, script, argument):
+        return self.worker_url
+
+    def close(self):
+        self.closed = True
+
+
+def test_context_accepts_registered_store_extension_worker_from_edge_ui(tmp_path):
+    settings = _settings(tmp_path)
+    extension_path = tmp_path / "extension-id" / "0.9.1_0"
+    extension_path.mkdir(parents=True)
+    worker_url = (
+        f"chrome-extension://{settings.edge_extension_id}/js/background.js"
+    )
+    page = FakeExtensionManagementPage(worker_url)
+    context = FakeContext(page=page, service_workers=[])
+    manager = FakePlaywrightManager()
+
+    with EdgeProfileDownloader(
+        settings,
+        download_dir=tmp_path / "downloads",
+        extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        edge_executable=_edge_executable(tmp_path),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+    ):
+        pass
+
+    assert page.goto_call == (
+        "edge://extensions",
+        {
+            "wait_until": "domcontentloaded",
+            "timeout": settings.selector_wait_seconds * 1000,
+        },
+    )
+    assert page.wait_for_function_calls[0][1] == settings.edge_extension_id
+    assert page.closed is True
+    assert context.wait_for_event_calls == []
+
+
+def test_context_discovers_installed_extension_from_dedicated_profile(tmp_path):
+    settings = _settings(tmp_path)
+    version_dir = (
+        settings.edge_profile_dir
+        / "Default"
+        / "Extensions"
+        / settings.edge_extension_id
+        / "0.9.1_0"
+    )
+    _write_manifest(version_dir, version="0.9.1")
+    manager = FakePlaywrightManager()
+    context = FakeContext()
+
+    with EdgeProfileDownloader(
+        settings,
+        download_dir=tmp_path / "downloads",
+        edge_executable=_edge_executable(tmp_path),
+        playwright_factory=lambda: manager,
+        context_factory=lambda **kwargs: context,
+    ) as downloader:
+        assert downloader.extension is not None
+        assert downloader.extension.path == version_dir
+        assert downloader.extension.version == "0.9.1"
+
+
 def test_context_closes_and_fails_when_extension_service_worker_never_loads(tmp_path):
     settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
     manager = FakePlaywrightManager()
@@ -865,18 +1015,38 @@ def test_context_closes_and_fails_when_extension_service_worker_never_loads(tmp_
     )
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        ChromiumExtensionDownloader(
+        EdgeProfileDownloader(
             settings,
             download_dir=tmp_path / "downloads",
             extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+            edge_executable=edge_executable,
             playwright_factory=lambda: manager,
             context_factory=lambda **kwargs: context,
         ).__enter__()
 
-    assert exc_info.value.code == "extension_not_loaded"
+    assert exc_info.value.code == "extension_not_installed"
+    assert "setup-browser" in str(exc_info.value)
     assert exc_info.value.retryable is False
     assert context.closed is True
     assert manager.stopped is True
+
+
+def test_context_reports_missing_dedicated_profile_install_before_playwright(tmp_path):
+    settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
+    manager = FakePlaywrightManager()
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        EdgeProfileDownloader(
+            settings,
+            download_dir=tmp_path / "downloads",
+            edge_executable=edge_executable,
+            playwright_factory=lambda: manager,
+        ).__enter__()
+
+    assert exc_info.value.code == "extension_not_installed"
+    assert "setup-browser" in str(exc_info.value)
+    assert manager.stopped is False
 
 
 def test_context_rejects_default_edge_profile(tmp_path):
@@ -890,7 +1060,7 @@ def test_context_rejects_default_edge_profile(tmp_path):
     )
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        ChromiumExtensionDownloader(
+        EdgeProfileDownloader(
             settings,
             download_dir=tmp_path / "downloads",
             environ={"LOCALAPPDATA": str(local_app_data)},
@@ -902,6 +1072,7 @@ def test_context_rejects_default_edge_profile(tmp_path):
 
 def test_context_classifies_download_directory_setup_permission_error(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
     download_dir = tmp_path / "downloads"
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
     extension_path.mkdir(parents=True)
@@ -915,10 +1086,11 @@ def test_context_classifies_download_directory_setup_permission_error(tmp_path, 
     monkeypatch.setattr(Path, "mkdir", deny_download_directory)
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        ChromiumExtensionDownloader(
+        EdgeProfileDownloader(
             settings,
             download_dir=download_dir,
             extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+            edge_executable=edge_executable,
         ).__enter__()
 
     assert exc_info.value.code == "automation_directory_unavailable"
@@ -927,6 +1099,7 @@ def test_context_classifies_download_directory_setup_permission_error(tmp_path, 
 
 def test_context_rejects_existing_unwritable_download_directory(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
+    edge_executable = _edge_executable(tmp_path)
     download_dir = tmp_path / "downloads"
     download_dir.mkdir()
     extension_path = tmp_path / "extension-id" / "0.9.1_0"
@@ -941,10 +1114,11 @@ def test_context_rejects_existing_unwritable_download_directory(tmp_path, monkey
     monkeypatch.setattr(Path, "open", deny_write_probe)
 
     with pytest.raises(DownloaderConfigError) as exc_info:
-        ChromiumExtensionDownloader(
+        EdgeProfileDownloader(
             settings,
             download_dir=download_dir,
             extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+            edge_executable=edge_executable,
         ).__enter__()
 
     assert exc_info.value.code == "download_directory_unwritable"
@@ -1062,11 +1236,12 @@ def _download_from_test_page(tmp_path, page, *, clock=None):
     clock = clock or FakeClock()
     page.clock = clock
 
-    with ChromiumExtensionDownloader(
+    with EdgeProfileDownloader(
         settings,
         download_dir=page.download_dir,
         minimum_file_size=10,
         extension=ExtensionInstallation(extension_path, "0.9.1", {}),
+        edge_executable=_edge_executable(tmp_path),
         playwright_factory=lambda: manager,
         context_factory=lambda **kwargs: context,
         monotonic=clock.monotonic,

@@ -65,6 +65,8 @@ class AutomationSettings:
     runs_dir: Path
     logs_dir: Path
     diagnostics_dir: Path
+    # Deprecated storage name retained so direct/test callers lose no configuration.
+    # New code should use edge_profile_dir.
     chromium_profile_dir: Path
     edge_extension_id: str
     kol_id: str
@@ -79,6 +81,14 @@ class AutomationSettings:
     selector_wait_seconds: int
     download_timeout_seconds: int
     download_stable_seconds: int
+
+    @property
+    def edge_profile_dir(self) -> Path:
+        """Dedicated Edge user-data directory.
+
+        ``chromium_profile_dir`` remains as a deprecated compatibility alias.
+        """
+        return self.chromium_profile_dir
 
 
 def _positive_int(env: Mapping[str, str], setting: str, default: int) -> int:
@@ -240,12 +250,11 @@ def load_automation_settings(
         chromium_profile_dir=_resolved_path(
             environment,
             (
-                "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR"
-                if "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR" in environment
-                or "DKOL_AUTOMATION_EDGE_PROFILE_DIR" not in environment
-                else "DKOL_AUTOMATION_EDGE_PROFILE_DIR"
+                "DKOL_AUTOMATION_EDGE_PROFILE_DIR"
+                if "DKOL_AUTOMATION_EDGE_PROFILE_DIR" in environment
+                else "DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR"
             ),
-            "chromium-profile",
+            "edge-profile",
             base=automation_root,
         ),
         edge_extension_id=_extension_id(environment),

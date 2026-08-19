@@ -1,32 +1,55 @@
-"""Interactive one-time setup for the dedicated YouTube automation profile."""
+"""Setup and verification for the dedicated Microsoft Edge automation profile."""
 
 from __future__ import annotations
 
+import os
+import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from .. import config
 from . import PlaylistVideo
-from .downloader import ChromiumExtensionDownloader, youtube_bot_gate_visible
+from .downloader import (
+    DownloaderError,
+    EdgeProfileDownloader,
+    edge_profile_is_locked,
+    ensure_edge_profile_isolated,
+    locate_microsoft_edge,
+    youtube_bot_gate_visible,
+)
 from .playlist import discover_playlist_videos
 
 FORMAT_LINK_SELECTOR = 'a[id^="ytdl_link_"][href][download]'
-SETUP_POLL_INTERVAL_SECONDS = 1.0
+EDGE_ADDONS_URL_TEMPLATE = "https://microsoftedge.microsoft.com/addons/detail/{extension_id}"
+
+
+class AutomationBrowserSetupStatus(StrEnum):
+    READY = "ready"
+    LAUNCHED = "launched"
+    PROFILE_LOCKED = "profile_locked"
 
 
 @dataclass(frozen=True, slots=True)
 class AutomationBrowserSetupResult:
-    video_id: str
-    title: str
-    url: str
-    waited_seconds: float
+    video_id: str = ""
+    title: str = ""
+    url: str = ""
+    waited_seconds: float = 0.0
+    status: AutomationBrowserSetupStatus = AutomationBrowserSetupStatus.READY
+    profile_dir: Path | None = None
+    extension_version: str = ""
+    process_id: int | None = None
+    reason_code: str | None = None
+    addons_url: str = ""
 
 
 class AutomationBrowserSetupError(RuntimeError):
-    """An expected interactive browser setup failure."""
+    """An expected interactive browser setup or verification failure."""
 
     def __init__(self, code: str, message: str) -> None:
         self.code = code
@@ -38,35 +61,94 @@ def setup_automation_browser(
     settings: config.AutomationSettings | None = None,
     *,
     timeout_seconds: float,
+    verify_only: bool = False,
     downloader_factory: Callable[[config.AutomationSettings], Any] | None = None,
     discover: Callable[
         [Any, config.AutomationSettings], list[PlaylistVideo]
     ] = discover_playlist_videos,
     monotonic: Callable[[], float] = time.monotonic,
+    edge_locator: Callable[..., Path] = locate_microsoft_edge,
+    lock_checker: Callable[[str | Path], bool] = edge_profile_is_locked,
+    process_factory: Callable[..., Any] = subprocess.Popen,
+    environ: Mapping[str, str] | None = None,
 ) -> AutomationBrowserSetupResult:
-    """Keep the visible dedicated profile open until YouTube and the extension are ready."""
+    """Verify a closed profile, or open normal Edge so the user can finish setup."""
     if timeout_seconds <= 0:
         raise ValueError("browser setup timeout must be positive")
     resolved = config.load_automation_settings() if settings is None else settings
-    factory = downloader_factory or ChromiumExtensionDownloader
+    environment = os.environ if environ is None else environ
+    ensure_edge_profile_isolated(resolved.edge_profile_dir, environ=environment)
+    addons_url = edge_addons_url(resolved.edge_extension_id)
 
-    with factory(resolved) as downloader:
+    if lock_checker(resolved.edge_profile_dir):
+        return AutomationBrowserSetupResult(
+            status=AutomationBrowserSetupStatus.PROFILE_LOCKED,
+            profile_dir=resolved.edge_profile_dir,
+            reason_code="edge_profile_in_use",
+            addons_url=addons_url,
+            url=resolved.playlist_url,
+        )
+
+    edge_executable = edge_locator(environ=environment)
+    factory = downloader_factory or (
+        lambda value: EdgeProfileDownloader(
+            value,
+            edge_executable=edge_executable,
+            environ=environment,
+        )
+    )
+    try:
+        return _verify_automation_browser(
+            resolved,
+            timeout_seconds=timeout_seconds,
+            downloader_factory=factory,
+            discover=discover,
+            monotonic=monotonic,
+            addons_url=addons_url,
+        )
+    except (AutomationBrowserSetupError, DownloaderError) as exc:
+        if verify_only:
+            raise
+        return _launch_normal_edge_setup(
+            resolved,
+            edge_executable=edge_executable,
+            addons_url=addons_url,
+            reason_code=exc.code,
+            process_factory=process_factory,
+        )
+
+
+def edge_addons_url(extension_id: str) -> str:
+    return EDGE_ADDONS_URL_TEMPLATE.format(extension_id=extension_id)
+
+
+def _verify_automation_browser(
+    settings: config.AutomationSettings,
+    *,
+    timeout_seconds: float,
+    downloader_factory: Callable[[config.AutomationSettings], Any],
+    discover: Callable[[Any, config.AutomationSettings], list[PlaylistVideo]],
+    monotonic: Callable[[], float],
+    addons_url: str,
+) -> AutomationBrowserSetupResult:
+    started = monotonic()
+    with downloader_factory(settings) as downloader:
         context = getattr(downloader, "context", None)
         if context is None:
             raise AutomationBrowserSetupError(
                 "browser_context_missing",
-                "Chromium started without an automation browser context.",
+                "Microsoft Edge started without an automation browser context.",
             )
         try:
             page = context.new_page()
         except Exception as exc:
             raise AutomationBrowserSetupError(
                 "browser_page_failed",
-                f"The automation browser could not create a setup page: {exc}",
+                f"The automation browser could not create a verification page: {exc}",
             ) from exc
         try:
             try:
-                videos = discover(page, resolved)
+                videos = discover(page, settings)
             except Exception as exc:
                 raise AutomationBrowserSetupError(
                     "playlist_discovery_failed",
@@ -83,7 +165,7 @@ def setup_automation_browser(
                 page.goto(
                     watch_url,
                     wait_until="domcontentloaded",
-                    timeout=resolved.page_wait_seconds * 1000,
+                    timeout=settings.page_wait_seconds * 1000,
                 )
             except Exception as exc:
                 raise AutomationBrowserSetupError(
@@ -91,44 +173,85 @@ def setup_automation_browser(
                     f"The latest YouTube watch page could not be opened: {exc}",
                 ) from exc
 
-            started = monotonic()
-            deadline = started + timeout_seconds
-            while True:
-                gate_visible = youtube_bot_gate_visible(page)
-                if not gate_visible and _format_link_ready(page):
-                    return AutomationBrowserSetupResult(
-                        video_id=video.video_id,
-                        title=video.title,
-                        url=watch_url,
-                        waited_seconds=max(0.0, monotonic() - started),
-                    )
-
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    if gate_visible:
-                        raise AutomationBrowserSetupError(
-                            "youtube_auth_timeout",
-                            "YouTube still shows its bot confirmation gate. Complete the "
-                            "one-time sign-in in the visible automation browser and run "
-                            "`dkol automate setup-browser` again.",
-                        )
-                    raise AutomationBrowserSetupError(
-                        "extension_format_timeout",
-                        "YouTube authentication succeeded, but the Video downloader "
-                        "extension did not expose a format link with href/download "
-                        "attributes before the setup timeout.",
-                    )
-                page.wait_for_timeout(
-                    max(
-                        1,
-                        round(
-                            min(SETUP_POLL_INTERVAL_SECONDS, remaining) * 1000
-                        ),
-                    )
+            if youtube_bot_gate_visible(page):
+                raise AutomationBrowserSetupError(
+                    "youtube_auth_required",
+                    "YouTube still requires sign-in in the dedicated Edge profile. Run "
+                    "`dkol automate setup-browser`, sign in, and close Edge.",
                 )
+            wait_for_selector = getattr(page, "wait_for_selector", None)
+            if callable(wait_for_selector):
+                with suppress(Exception):
+                    wait_for_selector(
+                        FORMAT_LINK_SELECTOR,
+                        state="attached",
+                        timeout=max(1, round(timeout_seconds * 1000)),
+                    )
+            if youtube_bot_gate_visible(page):
+                raise AutomationBrowserSetupError(
+                    "youtube_auth_required",
+                    "YouTube still requires sign-in in the dedicated Edge profile. Run "
+                    "`dkol automate setup-browser`, sign in, and close Edge.",
+                )
+            if not _format_link_ready(page):
+                raise AutomationBrowserSetupError(
+                    "extension_format_unavailable",
+                    "The installed Video downloader extension did not expose a format link "
+                    "with href/download attributes on the latest watch page. Open setup, "
+                    "confirm DOWNLOAD AS is visible, close Edge, and verify again.",
+                )
+            extension = getattr(downloader, "extension", None)
+            return AutomationBrowserSetupResult(
+                video_id=video.video_id,
+                title=video.title,
+                url=watch_url,
+                waited_seconds=max(0.0, monotonic() - started),
+                status=AutomationBrowserSetupStatus.READY,
+                profile_dir=settings.edge_profile_dir,
+                extension_version=str(getattr(extension, "version", "")),
+                addons_url=addons_url,
+            )
         finally:
             with suppress(Exception):
                 page.close()
+
+
+def _launch_normal_edge_setup(
+    settings: config.AutomationSettings,
+    *,
+    edge_executable: Path,
+    addons_url: str,
+    reason_code: str,
+    process_factory: Callable[..., Any],
+) -> AutomationBrowserSetupResult:
+    try:
+        settings.edge_profile_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AutomationBrowserSetupError(
+            "edge_profile_unavailable",
+            f"The dedicated Edge profile directory could not be created: {exc}",
+        ) from exc
+    argv = [
+        str(edge_executable),
+        f"--user-data-dir={settings.edge_profile_dir}",
+        addons_url,
+        settings.playlist_url,
+    ]
+    try:
+        process = process_factory(argv)
+    except OSError as exc:
+        raise AutomationBrowserSetupError(
+            "edge_launch_failed",
+            f"Normal Microsoft Edge could not be launched for setup: {exc}",
+        ) from exc
+    return AutomationBrowserSetupResult(
+        status=AutomationBrowserSetupStatus.LAUNCHED,
+        profile_dir=settings.edge_profile_dir,
+        process_id=getattr(process, "pid", None),
+        reason_code=reason_code,
+        addons_url=addons_url,
+        url=settings.playlist_url,
+    )
 
 
 def _format_link_ready(page: Any) -> bool:
@@ -141,6 +264,9 @@ def _format_link_ready(page: Any) -> bool:
 __all__ = [
     "AutomationBrowserSetupError",
     "AutomationBrowserSetupResult",
+    "AutomationBrowserSetupStatus",
+    "EDGE_ADDONS_URL_TEMPLATE",
     "FORMAT_LINK_SELECTOR",
+    "edge_addons_url",
     "setup_automation_browser",
 ]

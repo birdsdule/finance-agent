@@ -163,7 +163,7 @@ def test_automation_action_error_is_contained_and_actionable(tmp_path, monkeypat
     _patch_dashboard_runtime(monkeypatch, tmp_path, db)
 
     def fail(*args, **kwargs):
-        raise RuntimeError("Chromium missing")
+        raise RuntimeError("Edge profile not ready")
 
     monkeypatch.setattr(automation, "launch_youtube_daily_process", fail)
     at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
@@ -173,8 +173,8 @@ def test_automation_action_error_is_contained_and_actionable(tmp_path, monkeypat
 
     assert not at.exception
     errors = " ".join(item.value for item in at.error)
-    assert "Chromium missing" in errors
-    assert "playwright install chromium" in errors
+    assert "Edge profile not ready" in errors
+    assert "setup-browser --verify" in errors
 
 
 def test_scheduler_action_errors_are_contained(tmp_path, monkeypatch):

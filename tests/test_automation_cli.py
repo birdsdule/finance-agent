@@ -8,6 +8,7 @@ import pytest
 from distillation_kol import automation, cli, config
 from distillation_kol.automation import (
     AutomationBrowserSetupResult,
+    AutomationBrowserSetupStatus,
     AutomationStatus,
     AutomationStatusError,
     InProgressRunRecord,
@@ -137,24 +138,79 @@ def test_setup_browser_cli_passes_timeout_and_prints_typed_result(
         title="Latest update",
         url="https://www.youtube.com/watch?v=AAAAAAAAAAA",
         waited_seconds=30,
+        extension_version="0.9.1",
     )
     monkeypatch.setattr(config, "load_automation_settings", lambda: settings)
     monkeypatch.setattr(
         automation,
         "setup_automation_browser",
-        lambda value, *, timeout_seconds: calls.append(
-            (value, timeout_seconds)
+        lambda value, *, timeout_seconds, verify_only: calls.append(
+            (value, timeout_seconds, verify_only)
         )
         or result,
     )
 
     assert cli.main(
-        ["automate", "setup-browser", "--timeout-minutes", "3"]
+        ["automate", "setup-browser", "--verify", "--timeout-minutes", "3"]
     ) == 0
-    assert calls == [(settings, 180)]
+    assert calls == [(settings, 180, True)]
     assert capsys.readouterr().out == (
-        "setup-browser: ready video=AAAAAAAAAAA title=Latest update\n"
+        "setup-browser: ready video=AAAAAAAAAAA title=Latest update extension=0.9.1\n"
     )
+
+
+def test_setup_browser_cli_prints_normal_edge_setup_instructions(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    settings = _settings(tmp_path)
+    result = AutomationBrowserSetupResult(
+        status=AutomationBrowserSetupStatus.LAUNCHED,
+        profile_dir=settings.edge_profile_dir,
+        process_id=1234,
+        reason_code="extension_not_installed",
+    )
+    monkeypatch.setattr(config, "load_automation_settings", lambda: settings)
+    monkeypatch.setattr(
+        automation,
+        "setup_automation_browser",
+        lambda value, *, timeout_seconds, verify_only: result,
+    )
+
+    assert cli.main(["automate", "setup-browser"]) == 0
+    output = capsys.readouterr().out
+    assert "launched normal Microsoft Edge pid=1234" in output
+    assert "Install the Video downloader extension" in output
+    assert "Sign in to YouTube" in output
+    assert "confirm DOWNLOAD AS" in output
+    assert "Close every window" in output
+    assert "setup-browser` again" in output
+    assert "`--verify`" in output
+
+
+def test_setup_browser_cli_verify_reports_locked_profile(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    settings = _settings(tmp_path)
+    result = AutomationBrowserSetupResult(
+        status=AutomationBrowserSetupStatus.PROFILE_LOCKED,
+        profile_dir=settings.edge_profile_dir,
+        reason_code="edge_profile_in_use",
+    )
+    monkeypatch.setattr(config, "load_automation_settings", lambda: settings)
+    monkeypatch.setattr(
+        automation,
+        "setup_automation_browser",
+        lambda value, *, timeout_seconds, verify_only: result,
+    )
+
+    assert cli.main(["automate", "setup-browser", "--verify"]) == 1
+    output = capsys.readouterr().out
+    assert "setup window active" in output
+    assert "close the dedicated Edge window" in output
 
 
 def test_install_task_calls_scheduler_and_prints_schedule(tmp_path, monkeypatch, capsys):

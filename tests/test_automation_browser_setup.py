@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from distillation_kol import config
 from distillation_kol.automation import PlaylistVideo
 from distillation_kol.automation.browser_setup import (
     AutomationBrowserSetupError,
+    AutomationBrowserSetupStatus,
     FORMAT_LINK_SELECTOR,
+    edge_addons_url,
     setup_automation_browser,
 )
 
@@ -26,12 +32,11 @@ def _settings(tmp_path):
     )
 
 
-class FakeClock:
-    def __init__(self):
-        self.value = 0.0
-
-    def monotonic(self):
-        return self.value
+def _edge_executable(tmp_path):
+    executable = tmp_path / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"edge")
+    return executable
 
 
 class FakeBody:
@@ -39,29 +44,16 @@ class FakeBody:
         self.page = page
 
     def inner_text(self, **kwargs):
-        return (
-            "Sign in to confirm you’re not a bot"
-            if self.page.gate_visible
-            else "Latest update"
-        )
+        return "Sign in to confirm you’re not a bot" if self.page.auth_gate else "Latest"
 
 
 class FakeSetupPage:
-    def __init__(self, clock, states):
-        self.clock = clock
-        self.states = list(states)
-        self.state_index = 0
+    def __init__(self, *, auth_gate=False, format_ready=True):
+        self.auth_gate = auth_gate
+        self.format_ready = format_ready
         self.goto_call = None
-        self.wait_calls = []
+        self.wait_for_selector_calls = []
         self.closed = False
-
-    @property
-    def gate_visible(self):
-        return self.states[self.state_index][0]
-
-    @property
-    def format_ready(self):
-        return self.states[self.state_index][1]
 
     def goto(self, url, **kwargs):
         self.goto_call = (url, kwargs)
@@ -70,15 +62,13 @@ class FakeSetupPage:
         assert selector == "body"
         return FakeBody(self)
 
+    def wait_for_selector(self, selector, **kwargs):
+        self.wait_for_selector_calls.append((selector, kwargs))
+        return object() if self.format_ready else None
+
     def query_selector(self, selector):
         assert selector == FORMAT_LINK_SELECTOR
         return object() if self.format_ready else None
-
-    def wait_for_timeout(self, timeout_ms):
-        self.wait_calls.append(timeout_ms)
-        self.clock.value += timeout_ms / 1000
-        if self.state_index + 1 < len(self.states):
-            self.state_index += 1
 
     def close(self):
         self.closed = True
@@ -88,6 +78,7 @@ class FakeSetupDownloader:
     def __init__(self, page):
         self.page = page
         self.context = self
+        self.extension = SimpleNamespace(version="0.9.1")
         self.exited = False
 
     def __enter__(self):
@@ -101,73 +92,137 @@ class FakeSetupDownloader:
         return self.page
 
 
-def _run_setup(tmp_path, states, *, timeout_seconds=3):
+def test_setup_browser_verify_reports_ready_and_closes_playwright_edge(tmp_path):
     settings = _settings(tmp_path)
-    clock = FakeClock()
-    page = FakeSetupPage(clock, states)
+    page = FakeSetupPage()
     downloader = FakeSetupDownloader(page)
+    launches = []
+
     result = setup_automation_browser(
         settings,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=30,
+        verify_only=True,
         downloader_factory=lambda resolved: downloader,
         discover=lambda page, resolved: [VIDEO],
-        monotonic=clock.monotonic,
+        edge_locator=lambda **kwargs: _edge_executable(tmp_path),
+        lock_checker=lambda profile: False,
+        process_factory=lambda argv: launches.append(argv),
     )
-    return result, page, downloader
 
-
-def test_setup_browser_returns_immediately_when_already_authenticated(tmp_path):
-    result, page, downloader = _run_setup(tmp_path, [(False, True)])
-
+    assert result.status == AutomationBrowserSetupStatus.READY
     assert result.video_id == VIDEO.video_id
     assert result.title == VIDEO.title
-    assert result.url == f"https://www.youtube.com/watch?v={VIDEO.video_id}"
-    assert result.waited_seconds == 0
-    assert page.wait_calls == []
+    assert result.extension_version == "0.9.1"
+    assert result.profile_dir == settings.edge_profile_dir
     assert page.goto_call == (
-        result.url,
+        f"https://www.youtube.com/watch?v={VIDEO.video_id}",
         {"wait_until": "domcontentloaded", "timeout": 5_000},
     )
+    assert page.wait_for_selector_calls == [
+        (
+            FORMAT_LINK_SELECTOR,
+            {"state": "attached", "timeout": 30_000},
+        )
+    ]
     assert page.closed is True
     assert downloader.exited is True
+    assert launches == []
 
 
-def test_setup_browser_waits_through_login_transition_with_playwright_timeout(
-    tmp_path,
-):
-    result, page, downloader = _run_setup(
-        tmp_path,
-        [(True, False), (False, False), (False, True)],
+def test_setup_browser_auth_gate_launches_normal_edge_store_and_playlist(tmp_path):
+    settings = _settings(tmp_path)
+    page = FakeSetupPage(auth_gate=True, format_ready=False)
+    downloader = FakeSetupDownloader(page)
+    calls = []
+    executable = _edge_executable(tmp_path)
+
+    result = setup_automation_browser(
+        settings,
+        timeout_seconds=30,
+        downloader_factory=lambda resolved: downloader,
+        discover=lambda page, resolved: [VIDEO],
+        edge_locator=lambda **kwargs: executable,
+        lock_checker=lambda profile: False,
+        process_factory=lambda argv: calls.append(argv) or SimpleNamespace(pid=1234),
     )
 
-    assert result.video_id == VIDEO.video_id
-    assert result.waited_seconds == 2
-    assert page.wait_calls == [1_000, 1_000]
+    assert result.status == AutomationBrowserSetupStatus.LAUNCHED
+    assert result.reason_code == "youtube_auth_required"
+    assert result.process_id == 1234
+    assert calls == [
+        [
+            str(executable),
+            f"--user-data-dir={settings.edge_profile_dir}",
+            edge_addons_url(settings.edge_extension_id),
+            settings.playlist_url,
+        ]
+    ]
+    argv = calls[0]
+    assert not any("remote-debugging" in arg for arg in argv)
+    assert "--enable-automation" not in argv
+    assert not any("load-extension" in arg for arg in argv)
     assert page.closed is True
     assert downloader.exited is True
 
 
-def test_setup_browser_timeout_is_typed_and_closes_everything(tmp_path):
+def test_setup_browser_verify_preserves_youtube_auth_gate(tmp_path):
     settings = _settings(tmp_path)
-    clock = FakeClock()
-    page = FakeSetupPage(clock, [(True, False)])
+    page = FakeSetupPage(auth_gate=True, format_ready=False)
     downloader = FakeSetupDownloader(page)
+    launches = []
 
-    try:
+    with pytest.raises(AutomationBrowserSetupError) as exc_info:
         setup_automation_browser(
             settings,
-            timeout_seconds=2.5,
+            timeout_seconds=30,
+            verify_only=True,
             downloader_factory=lambda resolved: downloader,
             discover=lambda page, resolved: [VIDEO],
-            monotonic=clock.monotonic,
+            edge_locator=lambda **kwargs: _edge_executable(tmp_path),
+            lock_checker=lambda profile: False,
+            process_factory=lambda argv: launches.append(argv),
         )
-    except AutomationBrowserSetupError as error:
-        assert error.code == "youtube_auth_timeout"
-        assert error.retryable is False
-        assert "one-time sign-in" in str(error)
-    else:
-        raise AssertionError("setup_automation_browser did not time out")
 
-    assert page.wait_calls == [1_000, 1_000, 500]
+    assert exc_info.value.code == "youtube_auth_required"
+    assert launches == []
     assert page.closed is True
     assert downloader.exited is True
+
+
+def test_setup_browser_profile_locked_skips_verification_and_launch(tmp_path):
+    settings = _settings(tmp_path)
+    calls = []
+
+    result = setup_automation_browser(
+        settings,
+        timeout_seconds=30,
+        verify_only=True,
+        downloader_factory=lambda resolved: pytest.fail("must not verify locked profile"),
+        edge_locator=lambda **kwargs: pytest.fail("must not locate Edge for locked profile"),
+        lock_checker=lambda profile: True,
+        process_factory=lambda argv: calls.append(argv),
+    )
+
+    assert result.status == AutomationBrowserSetupStatus.PROFILE_LOCKED
+    assert result.reason_code == "edge_profile_in_use"
+    assert result.profile_dir == settings.edge_profile_dir
+    assert calls == []
+
+
+def test_setup_browser_verify_requires_at_least_one_format_link(tmp_path):
+    settings = _settings(tmp_path)
+    page = FakeSetupPage(format_ready=False)
+    downloader = FakeSetupDownloader(page)
+
+    with pytest.raises(AutomationBrowserSetupError) as exc_info:
+        setup_automation_browser(
+            settings,
+            timeout_seconds=30,
+            verify_only=True,
+            downloader_factory=lambda resolved: downloader,
+            discover=lambda page, resolved: [VIDEO],
+            edge_locator=lambda **kwargs: _edge_executable(tmp_path),
+            lock_checker=lambda profile: False,
+        )
+
+    assert exc_info.value.code == "extension_format_unavailable"

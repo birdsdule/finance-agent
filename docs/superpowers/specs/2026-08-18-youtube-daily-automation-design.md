@@ -10,7 +10,8 @@
 
 发现未处理的新视频后，自动完成：
 
-1. 使用 Playwright 管理的 Chromium 加载本机 Edge 的 Video downloader 扩展源码并下载 MP4；
+1. 使用 Playwright Python 驱动系统 Microsoft Edge，并使用专用 profile 中从 Edge Add-ons
+   安装的 Video downloader 扩展下载 MP4；
 2. 将视频放入现有 Rhino 导入目录；
 3. 启动现有导入中心后台任务；
 4. 转写、校正口播日期、蒸馏结构化观点；
@@ -21,13 +22,14 @@
 
 ## 已确认的运行环境
 
-- 浏览器运行时：Playwright 管理的 bundled Chromium（可见窗口）；
-- 扩展来源：Microsoft Edge `Default` 配置的只读安装目录；
+- 浏览器运行时：Playwright 驱动系统 `msedge.exe`（可见窗口）；
+- profile：`data/automation/edge-profile`，与用户日常 Edge `Default` profile 完全隔离；
+- 扩展来源：用户在该专用 profile 中通过 Microsoft Edge Add-ons 安装；
 - 扩展名称：Video downloader；
 - 扩展版本：0.9.1；
 - 扩展 ID：`kdchaffofkjcknmfgaimnahkifbcipdf`；
 - 扩展安装目录：
-  `%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Extensions\<extension-id>\<version>`；
+  `data\automation\edge-profile\Default\Extensions\<extension-id>\<version>`；
 - 扩展是 Manifest V3 内容脚本，不依赖工具栏弹窗；
 - 扩展在 YouTube 视频页注入下载按钮 `#ytdl_btn`；
 - 可下载格式链接使用 `#ytdl_link_<itag>`；
@@ -44,10 +46,10 @@
    - 读取前若干个视频的 ID、标题和链接；
    - 与本地自动化状态比较，计算未处理视频。
 
-2. **Chromium 扩展下载器**
-   - 使用 Playwright 的 persistent context 启动 bundled Chromium；
-   - 使用独立自动化浏览器配置，不复制或修改用户的 Default 配置；
-   - 通过 `--load-extension` 加载已安装的 Video downloader 扩展目录；
+2. **Edge profile 扩展下载器**
+   - 使用 Playwright persistent context 启动系统 `msedge.exe`；
+   - 使用独立自动化 Edge user-data-dir，不读取、复制或修改用户的 Default 配置；
+   - 使用已经通过 Edge Add-ons 安装在该 profile 中的 Video downloader 扩展；
    - 打开视频页并点击扩展注入的 DOM 元素；
    - 下载到现有 Rhino 导入目录。
 
@@ -60,7 +62,7 @@
 4. **Windows 定时任务安装器**
    - 创建或更新当前用户的 Windows Task Scheduler 任务；
    - 每天 10:00 开始，每 30 分钟重复一次，到 14:00 结束；
-   - 用户登录时运行，以允许可见 Chromium 窗口；
+   - 用户登录时运行，以允许可见 Edge 窗口；
    - 设置 `StartWhenAvailable`，错过触发时间后尽快补跑；
    - 设置 `WakeToRun`，允许系统唤醒；
    - 禁止并发实例。
@@ -98,41 +100,59 @@ Windows Task Scheduler 负责重试，不在 Python 进程中长时间 sleep：
 
 视频 ID 是自动化层的主去重键。下载文件名包含视频 ID，因此即使标题变化也不会重复下载。
 
-## Chromium 与 Edge 扩展加载
+## 系统 Edge 与专用 profile 扩展加载
 
 新增自动化浏览器配置目录：
 
-`data/automation/chromium-profile/`
+`data/automation/edge-profile/`
 
-Chrome/Edge branded browser 已移除对 `--load-extension` 和
-`--disable-extensions-except` 的支持，因此不能再使用系统 Edge channel。Playwright 必须安装并
-启动自己管理的 Chromium binary：
+主配置名为 `edge_profile_dir` / `DKOL_AUTOMATION_EDGE_PROFILE_DIR`。旧的
+`chromium_profile_dir` 属性和 `DKOL_AUTOMATION_CHROMIUM_PROFILE_DIR` 环境变量保留为弃用兼容
+入口，继续指向调用方显式配置的原目录，不移动、删除或复制已有 profile 数据；同时提供新
+`edge_profile_dir` 属性供新代码使用。两个环境变量同时存在时以新的 Edge 名称为准。
 
+用户必须先运行 `dkol automate setup-browser`。该命令直接启动普通 `msedge.exe`，只传
+`--user-data-dir=<专用 profile>`，并同时打开 Edge Add-ons 扩展页和配置的播放列表。它不使用
+remote debugging、automation、`--load-extension` 或 `--disable-extensions-except` 参数。用户在
+此窗口中：
+
+1. 从 Edge Add-ons 安装配置 ID 的 Video downloader；
+2. 登录 YouTube；
+3. 打开视频并确认 DOWNLOAD AS 与至少一个格式链接出现；
+4. 关闭所有使用该专用 profile 的 Edge 窗口。
+
+随后 `dkol automate setup-browser --verify` 或默认 setup 的启动前检查会短暂运行 Playwright
+verification。verification 从标准 Program Files 和 Windows App Paths 定位并校验 `msedge.exe`，
+调用 `playwright.chromium.launch_persistent_context()`：
+
+- `executable_path=<system msedge.exe>`；
+- `user_data_dir=data/automation/edge-profile`；
 - `headless=False`；
-- `--disable-extensions-except=<extension-dir>`；
-- `--load-extension=<extension-dir>`；
-- 不设置 `channel` 或 `executable_path`；
+- 通过 `ignore_default_args=["--disable-extensions"]` 移除 Playwright 默认的禁用扩展参数；
+- 不传 `--load-extension` 或 `--disable-extensions-except`；
 - 下载目录为当前导入中心配置的目录，默认
   `C:\Users\zhixuandu\Downloads\rhino`；
-- 自动化完成后关闭该 Chromium context。
+- verification 或自动化完成后关闭 Edge context。
 
-运行时动态解析扩展 ID 下版本号最高的目录，不将扩展代码复制进项目。若扩展不存在、被禁用或
-manifest 无法读取，任务标记为不可重试配置错误，并在 dashboard 提示重新安装扩展。
-manifest 必须是 MV3，并保留 `key` 与 background service worker；该 `key` 保证 unpacked extension
-在 Chromium 中仍使用配置的扩展 ID。
+运行时只从专用 profile 的 `Default/Extensions/<extension-id>` 动态解析版本号最高的目录，不从
+用户日常 Edge Default profile 读取扩展或 Cookie，也不将扩展代码复制进项目。若扩展不存在、
+被禁用或 manifest 无法读取，任务返回不可重试 `extension_not_installed` 并提示运行
+setup-browser。manifest 必须是 MV3，并具有 background service worker、downloads permission 和
+YouTube content script；store-installed manifest 不要求用于 side-load ID 固定的 `key`。
 
-context 启动后、任何播放列表或视频页导航前，下载器先检查 `context.service_workers`，必要时等待
-`serviceworker` event。只有 URL 为
+context 启动后、任何播放列表或视频页导航前，下载器先检查 `context.service_workers`。Edge 对
+store-installed MV3 worker 可能只公开注册信息而不立即激活 worker，因此还会读取
+`edge://extensions` 中该扩展的 `EXTENSION_SERVICE_WORKER_BACKGROUND` view，最后才等待
+`serviceworker` event。只有任一路径返回的 URL 为
 `chrome-extension://<configured-extension-id>/...` 才视为加载成功；在 selector timeout 内未出现
-时，必须先关闭 context，再抛出不可重试 `extension_not_loaded`。
+时，必须先关闭 context，再抛出不可重试 `extension_not_installed`。
 
 本机真实验收已观察到 YouTube 可见 bot gate：
-`Sign in to confirm you’re not a bot`。因此首次自动运行前需要执行一次
-`dkol automate setup-browser --timeout-minutes N`，在可见的独立 Chromium profile 中完成登录或
-bot challenge。命令发现播放列表最新视频并打开 watch page，只用
-`page.wait_for_timeout()` 等待 gate 消失且扩展出现至少一个带 `href`/`download` 的
-`a[id^="ytdl_link_"]`；它不点击下载、不复制 Cookie，也不写自动化日志。登录状态仅由 Chromium
-保留在该独立 profile 中，自动化仍不读取 Default profile 的 Cookies、历史记录或凭据。
+`Sign in to confirm you’re not a bot`。普通 Edge setup 负责人工登录；verification 发现播放列表
+最新视频并打开 watch page，要求 gate 不存在且扩展出现至少一个带 `href`/`download` 的
+`a[id^="ytdl_link_"]`。它不点击下载、不复制 Cookie，也不写自动化日志。登录状态仅由专用 Edge
+profile 保留。若 profile 的 `lockfile`/singleton lock 正被 Edge 持有，verification 不启动
+Playwright，只报告 setup 窗口仍活动并提示关闭。
 
 ## 播放列表发现
 
@@ -152,7 +172,7 @@ bot challenge。命令发现播放列表最新视频并打开 watch page，只�
 - 页面截图；
 - 页面 HTML 摘要；
 - Playwright 错误；
-- 扩展 manifest 版本和实际 Chromium browser 版本。
+- 专用 profile 的扩展 manifest 版本和实际 Microsoft Edge browser 版本。
 
 ## 下载流程
 
@@ -252,7 +272,8 @@ bot challenge。命令发现播放列表最新视频并打开 watch page，只�
 - `runs/<timestamp>.json`：每次调度运行结果；
 - `logs/<timestamp>.log`：文本日志；
 - `diagnostics/<timestamp>/`：失败截图和页面摘要；
-- `chromium-profile/`：独立 Playwright Chromium persistent profile。
+- `edge-profile/`：普通 Edge setup 与 Playwright verification/下载共享的专用 persistent
+  profile。
 
 每个视频记录：
 
@@ -273,7 +294,8 @@ JSON 状态采用现有导入中心相同的“临时文件 + 原子替换”写
 ```text
 dkol automate youtube-daily
 dkol automate youtube-daily --dry-run
-dkol automate setup-browser --timeout-minutes N
+dkol automate setup-browser
+dkol automate setup-browser --verify
 dkol automate install-task
 dkol automate uninstall-task
 dkol automate status
@@ -281,7 +303,9 @@ dkol automate status
 
 - `youtube-daily`：执行一次幂等检查/下载/导入；
 - `--dry-run`：只检查播放列表并报告将处理的视频，不点击下载；
-- `setup-browser`：一次性打开独立 profile 完成 YouTube 登录/bot challenge，并验证扩展格式链接；
+- `setup-browser`：若 profile 已关闭则先自动验证；未 ready 时用普通 Edge 打开 Edge Add-ons 和
+  播放列表，提示安装扩展、登录、确认 DOWNLOAD AS 后关闭；
+- `setup-browser --verify`：仅短暂运行 Playwright Edge verification，不打开交互 setup 窗口；
 - `install-task`：创建或更新 10:00–14:00 的 Windows 定时任务；
 - `uninstall-task`：删除定时任务，不删除下载或处理状态；
 - `status`：显示最近运行、视频状态和关联导入任务。
@@ -318,25 +342,26 @@ dkol automate status
 
 ### 需要用户处理
 
-- Playwright-managed Chromium binary 未安装；
+- 系统 Microsoft Edge 未安装或 `msedge.exe` 无法从 Program Files/App Paths 定位；
 - Video downloader 扩展不存在；
-- Chromium 未在 selector timeout 内加载配置 ID 的 MV3 service worker；
+- 专用 Edge profile 未在 selector timeout 内加载配置 ID 的 MV3 service worker；
 - YouTube 独立 profile 尚未完成一次性登录（`youtube_auth_required`）；
 - 扩展选择器/格式 ID 已变化；
 - 下载目录无权限；
 - Task Scheduler 注册失败；
-- Playwright 浏览器启动参数不再兼容。
+- Playwright 驱动系统 Edge 的 persistent-context 参数不再兼容。
 
 配置错误不会无限重试下载；状态页必须展示明确修复建议。
 
 ## 安全与隐私
 
 - 不读取或复制用户 Default Edge 配置中的 Cookies、密码和浏览历史；
-- YouTube 登录状态只保存在专用 Chromium profile，不复制、导出或记录 Cookie/凭据；
+- YouTube 登录状态只保存在专用 Edge profile，不复制、导出或记录 Cookie/凭据；
 - 不把本地视频、转写或日志发送给新的第三方系统；
 - 继续使用现有 Maestro、Azure Whisper 和本地数据库；
 - 日志不记录 API key、Cookies 或下载签名 URL；
-- 扩展目录只读加载，不修改扩展文件。
+- 扩展只通过专用 Edge profile 的正常 Add-ons 安装维护，自动化不修改扩展文件；
+- setup 与自动化均拒绝使用位于用户 Edge User Data/Default 树中的 profile 路径。
 
 ## 依赖
 
@@ -348,15 +373,14 @@ automation = [
 ]
 ```
 
-只安装 Chromium browser binary：
-
 - Python Playwright 可导入；
-- `python -m playwright install chromium` 成功；
-- `playwright.chromium.executable_path` 指向存在的文件；
-- 扩展目录存在；
-- 本地扩展启动测试能观察到配置 ID 的 service worker；
+- 系统 `msedge.exe` 存在并可从标准 Program Files 或 App Paths 定位；
+- 专用 profile 扩展目录存在；
+- Playwright 启动系统 Edge 后能观察到配置 ID 的 service worker；
 - 播放列表可打开；
 - `--dry-run` 可提取最新视频。
+
+Playwright bundled Chromium 不再是运行依赖；若此前已经安装则保留，不自动卸载。
 
 ## 测试
 
@@ -367,8 +391,10 @@ automation = [
 - 跨天补跑按旧到新、单次最多 3 个；
 - 文件名清理；
 - 扩展版本目录解析；
-- Chromium persistent-context 参数和 service-worker 身份验证；
-- bot gate 优先于 `format_unavailable`，以及 setup-browser 已登录、登录转换和超时关闭；
+- 系统 Edge executable/profile persistent-context 参数、无 side-load flags 和 service-worker
+  身份验证；
+- bot gate 优先于 `format_unavailable`，以及 setup-browser 普通 Edge argv、verify ready、
+  auth gate 和 profile lock；
 - 0.9.1 精确文件名转换和 Chrome uniquify 变体；
 - 仅在 `page.wait_for_timeout()` 期间派发的 late download event；
 - incomplete/hanging event 到达统一 deadline 后 cancel；
@@ -381,7 +407,7 @@ automation = [
 ### 集成测试
 
 - 使用本地 HTML fixture 模拟 playlist 和 watch 页面；
-- 使用本地测试扩展 fixture 验证 Chromium MV3 service worker 加载，并注入 `#ytdl_btn` 和格式
+- 使用本地测试扩展 fixture 验证 Edge MV3 service worker 加载，并注入 `#ytdl_btn` 和格式
   链接；
 - 下载小型测试文件后启动 mock import job；
 - dashboard AppTest 验证自动化状态区域渲染；
@@ -389,14 +415,13 @@ automation = [
 
 ### 本机验收
 
-1. 运行 `dkol automate youtube-daily --dry-run`，确认识别播放列表最新视频；
-2. 在用户确认后运行一次真实下载；
-3. 验证 MP4 落入 Rhino 目录且 video ID 命名正确；
-4. 验证导入任务自动启动；
-5. 验证观点和日报生成；
-6. 安装 Windows 定时任务；
-7. 检查任务历史和 dashboard 状态；
-8. 手工触发任务，验证幂等且不重复下载。
+1. 运行 `dkol automate setup-browser`，在普通 Edge 专用 profile 安装扩展并登录；
+2. 关闭 Edge 后运行 `dkol automate setup-browser --verify`；
+3. 运行 `dkol automate youtube-daily --dry-run`，确认识别播放列表最新视频；
+4. 在单独授权后运行一次真实下载；
+5. 验证 MP4、导入任务、观点和日报；
+6. 安装 Windows 定时任务并检查任务历史/dashboard；
+7. 手工触发任务，验证幂等且不重复下载。
 
 ## 验收标准
 

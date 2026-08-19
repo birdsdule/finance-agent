@@ -4,12 +4,12 @@
 > (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use
 > checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 使用已安装的 Edge Video downloader 扩展源码，通过 Playwright 管理的 Chromium
-稳定下载播放列表中的 MP4，并接入后续每日自动化。
+**Goal:** 使用系统 Microsoft Edge、专用 Edge profile 中从 Edge Add-ons 安装的 Video
+downloader 扩展稳定下载播放列表中的 MP4，并接入后续每日自动化。
 
-**Architecture:** 扩展源码始终从 Edge Default profile 的只读 Extensions 目录解析，但浏览器
-运行时使用 Playwright bundled Chromium、独立 persistent profile 和可见窗口。下载器在访问
-播放列表或视频页前验证配置 ID 对应的 MV3 service worker 已加载，并用单一 monotonic deadline
+**Architecture:** 用户只在普通 Edge 窗口中设置 `data/automation/edge-profile`，不会读取、
+复制或修改用户的 Default profile。每日任务由 Playwright Python 驱动系统 `msedge.exe` 的同一
+persistent profile，启动后验证配置 ID 对应的 MV3 service worker，再用单一 monotonic deadline
 协调 download event 与 `chrome.downloads` 文件系统回退。
 
 **Tech Stack:** Python 3.11、Playwright sync API、Manifest V3、pytest、Ruff。
@@ -36,8 +36,8 @@
    自动化根目录解析，不能依赖 Task Scheduler 的工作目录。
 4. 增加自动化包公共类型和状态常量；后续自动化组件只消费 `AutomationSettings`，不直接读取
    自动化环境变量或模块级配置值。
-5. 安装 Playwright Python 包，并只执行 `python -m playwright install chromium` 安装
-   Playwright 管理的 Chromium；不安装 Firefox 或 WebKit。
+5. 安装 Playwright Python 包；浏览器运行时使用系统 Microsoft Edge，不要求 bundled Chromium。
+   已有 Playwright Chromium 可以保留，不自动卸载。
 
 验证：
 
@@ -70,7 +70,7 @@ python -m ruff check src tests
 python -m pytest tests/test_automation_state.py tests/test_automation_playlist.py -q
 ```
 
-## 任务 3：Chromium 扩展下载器
+## 任务 3：Edge profile 扩展下载器
 
 文件：
 
@@ -85,20 +85,20 @@ python -m pytest tests/test_automation_state.py tests/test_automation_playlist.p
 
 步骤：
 
-- [x] 将公开实现命名为 `ChromiumExtensionDownloader`；保留
-  `EdgeDownloader = ChromiumExtensionDownloader` 兼容别名，但新代码和文档不再要求
-  `msedge.exe`。
-- [x] 从 Edge Default Extensions 目录定位最高版本扩展，校验 Manifest V3、`key`、
-  background service worker、downloads permission 和 YouTube content script，且不复制或修改
-  扩展文件。
-- [x] 调用 `playwright.chromium.launch_persistent_context()`，传入独立
-  `user_data_dir`、`headless=False`、`--disable-extensions-except` 和 `--load-extension`，
-  不传 `channel` 或 `executable_path`。
-- [x] 启动后检查 `context.service_workers`，必要时
-  `context.wait_for_event("serviceworker", predicate=..., timeout=selector_timeout)`；若 URL
-  不是 `chrome-extension://<configured-id>/...`，关闭 context 并抛出不可重试
-  `extension_not_loaded`。
-- [x] 诊断信息记录 `context.browser.version` 的 Chromium 版本和 manifest 扩展版本。
+- [x] 将公开实现命名为 `EdgeProfileDownloader`；保留
+  `ChromiumExtensionDownloader` 和 `EdgeDownloader` 兼容别名。
+- [x] 从专用 profile 的 `Default/Extensions/<id>` 定位最高版本扩展，校验 Manifest V3、
+  background service worker、downloads permission 和 YouTube content script，且不读取用户
+  Default profile、不复制或修改扩展文件。
+- [x] 从标准 Program Files 和 Windows App Paths 定位、校验 `msedge.exe`，调用
+  `playwright.chromium.launch_persistent_context()`，传入专用 `user_data_dir`、
+  `executable_path`、`headless=False`，忽略 Playwright 默认 `--disable-extensions`，且不传
+  `--load-extension` 或 `--disable-extensions-except`。
+- [x] 启动后检查 `context.service_workers`；store-installed MV3 worker 未激活时，从
+  `edge://extensions` 读取已注册的 `EXTENSION_SERVICE_WORKER_BACKGROUND` URL，必要时再等待
+  `serviceworker` event。若 URL 不是 `chrome-extension://<configured-id>/...`，关闭 context
+  并抛出不可重试 `extension_not_installed`，提示运行 setup-browser。
+- [x] 诊断信息记录 `context.browser.version` 的 Edge 版本和专用 profile manifest 扩展版本。
 - [x] 实现 `extension_download_filename(raw_title)`，逐步复现 0.9.1 content/background
   filename 变换；匹配只允许精确文件名或 Chrome `conflictAction: uniquify` 产生的
   `name (N).mp4`。
@@ -111,13 +111,15 @@ python -m pytest tests/test_automation_state.py tests/test_automation_playlist.p
   然后抛出 `download_timeout`；没有 event 时继续使用 `chrome.downloads` 文件轮询回退。
 - [x] 将完成的 MP4 原子重命名为 `<video-id>_<sanitized-title>.mp4`，拒绝无关并发 MP4 和
   非 MP4。
-- [x] 单元测试覆盖 Chromium launch options、service-worker 成功/超时关闭、真实 0.9.1
+- [x] 单元测试覆盖系统 Edge launch options、无 side-load 参数、service-worker
+  成功/超时关闭、真实 0.9.1
   文件名/uniquify、只在 `page.wait_for_timeout()` 到达的 late event、未完成 event
   deadline/cancel，以及无关文件拒绝。
 - [x] 本机真实页面出现 `Sign in to confirm you’re not a bot` 后，格式判定优先返回不可重试
-  `youtube_auth_required`；新增 `dkol automate setup-browser --timeout-minutes N`，使用同一
-  可见独立 Chromium profile 完成一次性登录并验证最新 watch page 的扩展格式链接。setup 命令
-  不下载、不复制 Cookie、不写日志，且成功、转换、超时路径都关闭 page/context。
+  `youtube_auth_required`；`dkol automate setup-browser` 使用普通 `msedge.exe` 打开 Edge
+  Add-ons 和播放列表，用户安装扩展、登录、确认 DOWNLOAD AS 后关闭 Edge。
+  `dkol automate setup-browser --verify` 再短暂使用 Playwright Edge 验证 worker、认证和格式
+  链接；setup/verify 都不下载、不复制 Cookie、不写日志。
 
 验证：
 
@@ -125,8 +127,7 @@ python -m pytest tests/test_automation_state.py tests/test_automation_playlist.p
 python -m pytest tests/test_automation_downloader.py -q
 python -m pytest -q
 python -m ruff check src tests
-python -m playwright install chromium
-python -c "from pathlib import Path; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); e=Path(p.chromium.executable_path); b=p.chromium.launch(headless=True); print(f'{e}|exists={e.is_file()}|version={b.version}'); b.close(); p.stop()"
+dkol automate setup-browser --verify
 ```
 
 ## 任务 4：协调器与导入中心接入
@@ -185,7 +186,7 @@ python -m pytest tests/test_automation_scheduler.py -q
 步骤：
 
 1. 增加 `dkol automate youtube-daily [--dry-run]`。
-2. 增加 `setup-browser --timeout-minutes N`、install-task、uninstall-task、status。
+2. 增加 `setup-browser [--verify] [--timeout-minutes N]`、install-task、uninstall-task、status。
 3. 在导入中心展示调度、最近运行、最新视频、下载/导入状态和错误。
 4. “立即检查”启动独立后台进程，不阻塞页面。
 5. dashboard 中所有自动化异常只显示错误，不使页面崩溃。
@@ -200,12 +201,12 @@ python -m pytest tests/test_dashboard.py -q
 
 步骤：
 
-1. 首次运行 `dkol automate setup-browser --timeout-minutes 10`，在真实 bot gate 中完成一次性
-   登录并等待扩展格式链接出现。
-2. 运行 `dkol automate youtube-daily --dry-run`。
-3. 验证播放列表最新视频 ID 和标题。
-4. 运行一次真实自动下载。
-5. 验证 MP4 文件名、大小和扩展名。
+1. 运行 `dkol automate setup-browser`，在普通 Edge 的专用 profile 安装 Edge Add-ons 扩展、
+   登录 YouTube、确认 DOWNLOAD AS 和格式链接出现，然后关闭该 Edge。
+2. 运行 `dkol automate setup-browser --verify`，确认 worker、认证和格式链接均 ready。
+3. 运行 `dkol automate youtube-daily --dry-run`。
+4. 验证播放列表最新视频 ID 和标题。
+5. 在单独授权的验收任务中运行一次真实自动下载并验证产物。
 6. 验证导入任务启动并生成观点/日报。
 7. 运行 `dkol automate install-task`。
 8. 查询任务状态和下一次运行时间。
@@ -221,7 +222,7 @@ python -m ruff check src tests
 
 ## 提交策略
 
-1. `feat(automation): add playlist discovery and Chromium extension downloader`
+1. `feat(automation): add playlist discovery and Edge profile downloader`
 2. `feat(automation): orchestrate daily download and import`
 3. `feat(automation): add scheduler, CLI and dashboard controls`
 
@@ -230,5 +231,5 @@ python -m ruff check src tests
 - `.env`
 - `data/automation/`
 - 下载的视频
-- Chromium 自动化 profile
+- Edge 自动化 profile
 - 自动化日志、截图和页面摘要

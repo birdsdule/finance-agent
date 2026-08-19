@@ -568,8 +568,9 @@ def _render_daily_automation(db_path: Path) -> None:
             st.error(
                 "无法启动每日自动抓取："
                 f"{automation.safe_error_message(exc)}。"
-                "请安装 `.[automation]`、运行 "
-                "`python -m playwright install chromium`，并确认 Edge 下载扩展已启用。"
+                "请安装 `.[automation]`，运行 `dkol automate setup-browser`，"
+                "在专用 Edge profile 安装扩展并登录 YouTube，然后关闭 Edge 并执行 "
+                "`dkol automate setup-browser --verify`。"
             )
         else:
             if launched.launched:

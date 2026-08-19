@@ -67,12 +67,14 @@ from .downloader import (  # noqa: E402
     DownloaderErrorCategory,
     DownloaderRetryableError,
     EdgeDownloader,
+    EdgeProfileDownloader,
     ExtensionInstallation,
     download_video,
 )
 from .browser_setup import (  # noqa: E402
     AutomationBrowserSetupError,
     AutomationBrowserSetupResult,
+    AutomationBrowserSetupStatus,
     setup_automation_browser,
 )
 from .youtube_daily import RunResult, run_youtube_daily  # noqa: E402
@@ -101,6 +103,7 @@ __all__ = [
     "AutomationLaunchError",
     "AutomationBrowserSetupError",
     "AutomationBrowserSetupResult",
+    "AutomationBrowserSetupStatus",
     "AutomationState",
     "AutomationStateError",
     "AutomationStatus",
@@ -112,6 +115,7 @@ __all__ = [
     "DownloaderErrorCategory",
     "DownloaderRetryableError",
     "EdgeDownloader",
+    "EdgeProfileDownloader",
     "ExtensionInstallation",
     "InProgressRunRecord",
     "MAX_CONSUMED_IMPORT_JOB_IDS",

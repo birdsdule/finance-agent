@@ -23,9 +23,9 @@ from ..import_center import (
 )
 from . import (
     AutomationState,
-    ChromiumExtensionDownloader,
     DownloaderConfigError,
     DownloaderError,
+    EdgeProfileDownloader,
     InProgressRunRecord,
     MAX_CONSUMED_IMPORT_JOB_IDS,
     PlaylistVideo,
@@ -465,11 +465,11 @@ def _discover_and_download(
     selected: list[PlaylistVideo] = []
     configuration_failure = False
     try:
-        with ChromiumExtensionDownloader(settings) as downloader:
+        with EdgeProfileDownloader(settings) as downloader:
             if downloader.context is None:
                 raise DownloaderConfigError(
                     "browser_context_missing",
-                    "Chromium started without an automation browser context.",
+                    "Microsoft Edge started without an automation browser context.",
                 )
             page = downloader.context.new_page()
             try:
