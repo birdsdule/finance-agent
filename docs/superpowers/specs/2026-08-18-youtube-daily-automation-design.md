@@ -205,8 +205,13 @@ Playwright，只报告 setup 窗口仍活动并提示关闭。
 5. event 存在时以其 suggested filename 缩小候选；若 Playwright 使用 GUID 临时名，只允许关联
    唯一的新建/变更文件。文件已有稳定完成证据后才调用 `failure()` 和 `path()`，并要求返回路径与
    唯一候选一致；
-6. 没有 event 时继续按扩展预期文件名执行 `chrome.downloads` 文件系统回退；
-7. deadline 到期时，在 page/context dispatcher 仍活动时 best-effort 调用 `download.cancel()`，
+6. 没有 event 时优先按扩展预期文件名执行 `chrome.downloads` 文件系统回退；也可接受唯一稳定的
+   bare UUID 文件，但必须是本次点击后新建/变更、直接位于下载目录、普通非 symlink 文件、超过
+   最小大小、没有 `.crdownload`，且前 32 bytes 含可识别 MP4 brand 的 ISO BMFF `ftyp` box。
+   多个稳定 UUID MP4 立即返回可重试 `download_ambiguous`，非 MP4 或无关 UUID 被忽略；
+7. 页面导航完成后、点击扩展前及点击格式链接前，必须从 `page.url` 解析并精确匹配请求的 video
+   ID；同 ID 的额外参数允许，redirect/SPA mismatch 返回可重试 `video_id_mismatch` 且不下载；
+8. deadline 到期时，在 page/context dispatcher 仍活动时 best-effort 调用 `download.cancel()`，
    然后返回可重试 `download_timeout`。
 
 单个视频下载超时 30 分钟。超时文件和 `.crdownload` 保留用于诊断，但不会传给导入中心。
@@ -296,6 +301,7 @@ dkol automate youtube-daily
 dkol automate youtube-daily --dry-run
 dkol automate setup-browser
 dkol automate setup-browser --verify
+dkol automate recover-download --path PATH --video-id VIDEO_ID --title TITLE
 dkol automate install-task
 dkol automate uninstall-task
 dkol automate status
@@ -306,6 +312,8 @@ dkol automate status
 - `setup-browser`：若 profile 已关闭则先自动验证；未 ready 时用普通 Edge 打开 Edge Add-ons 和
   播放列表，提示安装扩展、登录、确认 DOWNLOAD AS 后关闭；
 - `setup-browser --verify`：仅短暂运行 Playwright Edge verification，不打开交互 setup 窗口；
+- `recover-download`：只接收明确给定的 bare UUID path、video ID 和 state 中核对过的 title；复用
+  下载目录、大小、symlink、`.crdownload` 和 MP4 `ftyp` 校验后原子重命名，不扫描或猜测文件；
 - `install-task`：创建或更新 10:00–14:00 的 Windows 定时任务；
 - `uninstall-task`：删除定时任务，不删除下载或处理状态；
 - `status`：显示最近运行、视频状态和关联导入任务。
@@ -399,6 +407,7 @@ Playwright bundled Chromium 不再是运行依赖；若此前已经安装则保�
 - 仅在 `page.wait_for_timeout()` 期间派发的 late download event；
 - incomplete/hanging event 到达统一 deadline 后 cancel；
 - 无关并发 MP4 和非 MP4 拒绝；
+- bare UUID MP4 signature/size/incomplete/symlink/多候选，以及 navigation/late video ID mismatch；
 - 下载完成判定；
 - 状态原子写入和恢复；
 - import job 关联与状态转换；

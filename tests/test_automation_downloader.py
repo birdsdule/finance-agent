@@ -32,6 +32,16 @@ from distillation_kol.automation.downloader import (
 
 
 VIDEO_ID = "AbCdEfGhI_0"
+ANONYMOUS_NAME = "016a405b-1349-4608-af04-166f53279f2f"
+
+
+def _mp4_bytes(*, brand=b"mp42", payload_size=32):
+    return (
+        b"\x00\x00\x00\x18ftyp"
+        + brand
+        + b"\x00\x00\x00\x00isommp42"
+        + b"x" * payload_size
+    )
 
 
 def _settings(tmp_path, **overrides):
@@ -647,6 +657,141 @@ def test_polling_timeout_is_retryable_and_does_not_return_incomplete(tmp_path):
     assert "incomplete" in str(exc_info.value).lower()
 
 
+def test_polling_accepts_one_stable_anonymous_mp4_immediately(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    candidate = tmp_path / ANONYMOUS_NAME
+    candidate.write_bytes(_mp4_bytes())
+    clock = FakeClock()
+
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=1,
+        timeout_seconds=30 * 60,
+        poll_interval_seconds=1,
+        monotonic=clock.monotonic,
+        wait=clock.sleep,
+        expected_filenames=("Expected title.mp4",),
+    )
+
+    assert result == candidate
+    assert clock.value == 1
+
+
+def test_polling_accepts_anonymous_mp4_changed_after_snapshot(tmp_path):
+    candidate = tmp_path / ANONYMOUS_NAME
+    candidate.write_bytes(b"old")
+    before = snapshot_download_directory(tmp_path)
+
+    def mutate(sleep_count):
+        if sleep_count == 1:
+            candidate.write_bytes(_mp4_bytes())
+
+    clock = FakeClock(mutate)
+    result = poll_for_completed_download(
+        tmp_path,
+        before,
+        minimum_file_size=10,
+        stable_seconds=1,
+        timeout_seconds=5,
+        poll_interval_seconds=1,
+        monotonic=clock.monotonic,
+        wait=clock.sleep,
+    )
+
+    assert result == candidate
+    assert clock.value == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "companion"),
+    [
+        (b"x" * 64, False),
+        (_mp4_bytes(payload_size=0)[:10], False),
+        (_mp4_bytes(), True),
+    ],
+)
+def test_polling_ignores_invalid_anonymous_candidates(
+    tmp_path,
+    payload,
+    companion,
+):
+    before = snapshot_download_directory(tmp_path)
+    candidate = tmp_path / ANONYMOUS_NAME
+    candidate.write_bytes(payload)
+    if companion:
+        Path(f"{candidate}.crdownload").write_bytes(b"partial")
+    (tmp_path / "not-a-uuid").write_bytes(_mp4_bytes())
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        poll_for_completed_download(
+            tmp_path,
+            before,
+            minimum_file_size=10,
+            stable_seconds=1,
+            timeout_seconds=2,
+            poll_interval_seconds=1,
+            monotonic=clock.monotonic,
+            wait=clock.sleep,
+        )
+
+    assert exc_info.value.code == "download_timeout"
+
+
+def test_polling_rejects_anonymous_symlink_path_escape(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.mp4"
+    outside.write_bytes(_mp4_bytes())
+    candidate = tmp_path / ANONYMOUS_NAME
+    try:
+        candidate.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"file symlinks are unavailable: {exc}")
+    before = {}
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        poll_for_completed_download(
+            tmp_path,
+            before,
+            minimum_file_size=10,
+            stable_seconds=1,
+            timeout_seconds=2,
+            poll_interval_seconds=1,
+            monotonic=clock.monotonic,
+            wait=clock.sleep,
+        )
+
+    assert exc_info.value.code == "download_timeout"
+
+
+def test_polling_multiple_anonymous_mp4s_are_immediately_ambiguous(tmp_path):
+    before = snapshot_download_directory(tmp_path)
+    first = tmp_path / ANONYMOUS_NAME
+    second = tmp_path / "38f3a9c6-c012-4cee-a831-ba747c06a89c"
+    first.write_bytes(_mp4_bytes())
+    second.write_bytes(_mp4_bytes(brand=b"isom"))
+    clock = FakeClock()
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        poll_for_completed_download(
+            tmp_path,
+            before,
+            minimum_file_size=10,
+            stable_seconds=1,
+            timeout_seconds=30 * 60,
+            poll_interval_seconds=1,
+            monotonic=clock.monotonic,
+            wait=clock.sleep,
+        )
+
+    assert exc_info.value.code == "download_ambiguous"
+    assert clock.value == 1
+    assert first.name in str(exc_info.value)
+    assert second.name in str(exc_info.value)
+
+
 class DiagnosticBody:
     def inner_text(self, **kwargs):
         return (
@@ -1137,6 +1282,8 @@ class DownloadPage:
         event_download=None,
         write_download_file=True,
         click_advance_seconds=0,
+        navigation_url=None,
+        late_redirect_url=None,
     ):
         self.download_dir = download_dir
         self.available = set(available)
@@ -1145,13 +1292,15 @@ class DownloadPage:
         self.event_download = event_download
         self.write_download_file = write_download_file
         self.click_advance_seconds = click_advance_seconds
+        self.navigation_url = navigation_url
+        self.late_redirect_url = late_redirect_url
         self.goto_call = None
         self.wait_calls = []
         self.handlers = {}
         self.closed = False
         self.clock = None
         self.wait_timeout_calls = []
-        self.button = FakeElement()
+        self.button = FakeElement(self._late_redirect)
         self.links = {
             selector: FakeElement(
                 lambda selector=selector: self._download(selector),
@@ -1164,7 +1313,7 @@ class DownloadPage:
 
     def goto(self, url, **kwargs):
         self.goto_call = (url, kwargs)
-        self.url = url
+        self.url = self.navigation_url or url
 
     def wait_for_selector(self, selector, **kwargs):
         self.wait_calls.append((selector, kwargs))
@@ -1199,6 +1348,10 @@ class DownloadPage:
 
     def close(self):
         self.closed = True
+
+    def _late_redirect(self):
+        if self.late_redirect_url is not None:
+            self.url = self.late_redirect_url
 
     def _download(self, selector):
         self.clicked_format = selector
@@ -1459,6 +1612,59 @@ def test_downloader_navigates_standard_url_downloads_and_atomically_names_file(t
     assert page.closed is True
 
 
+def test_downloader_allows_same_video_id_with_harmless_url_parameters(tmp_path):
+    download_dir = tmp_path / "downloads"
+    page = DownloadPage(
+        download_dir,
+        navigation_url=(
+            f"https://www.youtube.com/watch?v={VIDEO_ID}&list=PL123&t=90s"
+        ),
+    )
+
+    result = _download_from_test_page(tmp_path, page)
+
+    assert result == download_dir / f"{VIDEO_ID}_Daily market update.mp4"
+    assert page.button.clicked is True
+    assert page.clicked_format == "#ytdl_link_18"
+
+
+def test_downloader_rejects_navigation_video_id_mismatch_before_extension_click(
+    tmp_path,
+):
+    download_dir = tmp_path / "downloads"
+    page = DownloadPage(
+        download_dir,
+        navigation_url="https://www.youtube.com/watch?v=sxjTzyK1fLo",
+    )
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page)
+
+    assert exc_info.value.code == "video_id_mismatch"
+    assert exc_info.value.retryable is True
+    assert VIDEO_ID in str(exc_info.value)
+    assert "sxjTzyK1fLo" in str(exc_info.value)
+    assert page.button.clicked is False
+    assert page.clicked_format is None
+    assert list(download_dir.iterdir()) == []
+
+
+def test_downloader_rejects_late_video_id_redirect_before_format_click(tmp_path):
+    download_dir = tmp_path / "downloads"
+    page = DownloadPage(
+        download_dir,
+        late_redirect_url="https://www.youtube.com/watch?v=sxjTzyK1fLo",
+    )
+
+    with pytest.raises(DownloaderRetryableError) as exc_info:
+        _download_from_test_page(tmp_path, page)
+
+    assert exc_info.value.code == "video_id_mismatch"
+    assert page.button.clicked is True
+    assert page.clicked_format is None
+    assert list(download_dir.iterdir()) == []
+
+
 def test_downloader_trusts_anchor_download_filename_without_download_event(tmp_path):
     download_dir = tmp_path / "downloads"
     page = DownloadPage(
@@ -1515,6 +1721,94 @@ def test_finalize_rejects_non_mp4_without_renaming_it(tmp_path):
     assert exc_info.value.code == "download_incomplete"
     assert source.is_file()
     assert not (tmp_path / f"{VIDEO_ID}_Daily market update.mp4").exists()
+
+
+def test_recover_anonymous_download_validates_and_atomically_finalizes(tmp_path):
+    source = tmp_path / ANONYMOUS_NAME
+    payload = _mp4_bytes()
+    source.write_bytes(payload)
+
+    result = downloader_module.recover_anonymous_download(
+        source,
+        VIDEO_ID,
+        "Daily: market / update",
+        download_dir=tmp_path,
+        minimum_file_size=10,
+    )
+
+    assert result == tmp_path / f"{VIDEO_ID}_Daily market update.mp4"
+    assert result.read_bytes() == payload
+    assert not source.exists()
+
+
+@pytest.mark.parametrize(
+    ("payload", "companion"),
+    [
+        (b"not an mp4" * 8, False),
+        (_mp4_bytes(payload_size=0)[:10], False),
+        (_mp4_bytes(), True),
+    ],
+)
+def test_recover_anonymous_download_rejects_invalid_incomplete_or_small_source(
+    tmp_path,
+    payload,
+    companion,
+):
+    source = tmp_path / ANONYMOUS_NAME
+    source.write_bytes(payload)
+    if companion:
+        Path(f"{source}.crdownload").write_bytes(b"partial")
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module.recover_anonymous_download(
+            source,
+            VIDEO_ID,
+            "Daily market update",
+            download_dir=tmp_path,
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "recovery_source_invalid"
+    assert source.is_file()
+
+
+def test_recover_anonymous_download_rejects_outside_source(tmp_path):
+    source = tmp_path.parent / ANONYMOUS_NAME
+    source.write_bytes(_mp4_bytes())
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module.recover_anonymous_download(
+            source,
+            VIDEO_ID,
+            "Daily market update",
+            download_dir=tmp_path,
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "recovery_source_invalid"
+    assert source.is_file()
+
+
+def test_recover_anonymous_download_rejects_symlink(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-recovery.mp4"
+    outside.write_bytes(_mp4_bytes())
+    source = tmp_path / ANONYMOUS_NAME
+    try:
+        source.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"file symlinks are unavailable: {exc}")
+
+    with pytest.raises(DownloaderConfigError) as exc_info:
+        downloader_module.recover_anonymous_download(
+            source,
+            VIDEO_ID,
+            "Daily market update",
+            download_dir=tmp_path,
+            minimum_file_size=10,
+        )
+
+    assert exc_info.value.code == "recovery_source_invalid"
+    assert source.is_symlink()
 
 
 @pytest.mark.parametrize(

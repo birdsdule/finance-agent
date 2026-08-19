@@ -70,6 +70,7 @@ from .downloader import (  # noqa: E402
     EdgeProfileDownloader,
     ExtensionInstallation,
     download_video,
+    recover_anonymous_download,
 )
 from .browser_setup import (  # noqa: E402
     AutomationBrowserSetupError,
@@ -134,6 +135,7 @@ __all__ = [
     "VideoRecord",
     "VideoStatus",
     "download_video",
+    "recover_anonymous_download",
     "generate_scheduled_task_xml",
     "get_scheduled_task_status",
     "install_scheduled_task",

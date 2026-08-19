@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .. import config
 from . import PlaylistVideo
+from .playlist import parse_youtube_video_id
 from .redaction import redact_credentials
 
 YTDL_BUTTON_SELECTOR = "#ytdl_btn"
@@ -41,6 +42,21 @@ _EXTENSION_BACKGROUND_PUNCTUATION = re.compile(
     r"[`~!@#$%^&*()_|+\-=?;:'\",<>{}\[\]\\/]"
 )
 _CHROME_UNIQUIFY_SUFFIX = re.compile(r" \(([1-9]\d*)\)$")
+_ANONYMOUS_DOWNLOAD_NAME = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_MP4_COMPATIBLE_BRANDS = frozenset(
+    {
+        b"avc1",
+        b"dash",
+        b"isom",
+        b"M4A ",
+        b"M4V ",
+        b"mp41",
+        b"mp42",
+    }
+)
 _WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",
@@ -418,6 +434,21 @@ def poll_for_completed_download(
             if not _has_incomplete_companion(path)
             and (path not in before or before[path] != stamp)
         ]
+        event_correlated_paths = {path for path, _ in changed}
+        anonymous_paths = {
+            path
+            for path, _ in changed_files
+            if _is_qualifying_anonymous_mp4(
+                path,
+                directory,
+                minimum_file_size=minimum_file_size,
+            )
+        }
+        changed_by_path = {path: stamp for path, stamp in changed}
+        for path, stamp in changed_files:
+            if path in anonymous_paths:
+                changed_by_path.setdefault(path, stamp)
+        changed = list(changed_by_path.items())
         changed.sort(
             key=lambda item: (
                 -item[1].modified_ns,
@@ -426,6 +457,7 @@ def poll_for_completed_download(
         )
         qualifying_paths: set[Path] = set()
         stable_fallback_candidates: list[Path] = []
+        stable_anonymous_candidates: list[Path] = []
         for path, stamp in changed:
             if stamp.size <= minimum_file_size:
                 stable.pop(path, None)
@@ -436,36 +468,39 @@ def poll_for_completed_download(
                 stable[path] = (stamp.size, now)
                 continue
             if now - previous[1] >= stable_seconds:
-                if observed and complete_event is not None:
+                if (
+                    observed
+                    and complete_event is not None
+                    and path in event_correlated_paths
+                ):
                     matching = _events_matching_candidate(observed, path, event_names)
                     if len(matching) != 1:
                         stable.pop(path, None)
                         continue
                     return complete_event(matching[0], path)
-                stable_fallback_candidates.append(path)
+                if path in anonymous_paths:
+                    stable_anonymous_candidates.append(path)
+                else:
+                    stable_fallback_candidates.append(path)
         for path in tuple(stable):
             if path not in qualifying_paths:
                 stable.pop(path, None)
 
         if len(stable_fallback_candidates) == 1:
             return stable_fallback_candidates[0]
+        if not stable_fallback_candidates:
+            if len(stable_anonymous_candidates) > 1:
+                raise _download_ambiguous_error(
+                    stable_anonymous_candidates,
+                    description="anonymous MP4 filenames",
+                )
+            if len(stable_anonymous_candidates) == 1:
+                return stable_anonymous_candidates[0]
         if now >= resolved_deadline:
             if len(stable_fallback_candidates) > 1:
-                safe_names = ", ".join(
-                    json.dumps(
-                        _redact_sensitive_text(path.name),
-                        ensure_ascii=False,
-                    )
-                    for path in sorted(
-                        stable_fallback_candidates,
-                        key=lambda candidate: candidate.name.casefold(),
-                    )
-                )
-                raise DownloaderRetryableError(
-                    "download_ambiguous",
-                    "Multiple expected MP4 filenames created or changed after the "
-                    "format click remained complete at the download deadline: "
-                    f"{safe_names}. No candidate was selected; retry the download.",
+                raise _download_ambiguous_error(
+                    stable_fallback_candidates,
+                    description="expected MP4 filenames",
                 )
             break
         wait(min(poll_interval_seconds, max(resolved_deadline - now, 0.0)))
@@ -809,6 +844,7 @@ class EdgeProfileDownloader:
                 "page_navigation_failed",
                 f"YouTube watch page navigation failed for {video.video_id}: {exc}",
             ) from exc
+        _require_requested_video_id(page, video.video_id)
         if youtube_bot_gate_visible(page):
             raise _youtube_auth_required_error()
         try:
@@ -819,7 +855,10 @@ class EdgeProfileDownloader:
             )
             if button is None:
                 raise RuntimeError("selector returned no element")
+            _require_requested_video_id(page, video.video_id)
             button.click()
+        except DownloaderError:
+            raise
         except Exception as exc:
             if youtube_bot_gate_visible(page):
                 raise _youtube_auth_required_error() from exc
@@ -865,8 +904,11 @@ class EdgeProfileDownloader:
                 self._monotonic() + self.settings.download_timeout_seconds
             )
             try:
+                _require_requested_video_id(page, video.video_id)
                 link.click()
             except Exception as exc:
+                if isinstance(exc, DownloaderError):
+                    raise
                 raise DownloaderRetryableError(
                     "format_click_failed",
                     f"The selected Video downloader format link could not be clicked: {exc}",
@@ -895,7 +937,14 @@ class EdgeProfileDownloader:
                 raise
             return CompletedDownload(
                 downloaded_path,
-                trusted_mp4=downloaded_path in trusted_event_paths,
+                trusted_mp4=(
+                    downloaded_path in trusted_event_paths
+                    or _is_qualifying_anonymous_mp4(
+                        downloaded_path,
+                        self.download_dir,
+                        minimum_file_size=self.minimum_file_size,
+                    )
+                ),
             )
         finally:
             if event_attached:
@@ -978,6 +1027,70 @@ def download_video(
     options["download_dir"] = download_dir
     with EdgeProfileDownloader(resolved, **options) as downloader:
         return downloader.download(video)
+
+
+def recover_anonymous_download(
+    source_path: str | Path,
+    video_id: str,
+    title: str,
+    *,
+    download_dir: str | Path | None = None,
+    minimum_file_size: int = DEFAULT_MINIMUM_DOWNLOAD_BYTES,
+) -> Path:
+    """Validate and atomically finalize one explicitly identified anonymous MP4."""
+    if minimum_file_size < 0:
+        raise ValueError("minimum file size must not be negative")
+    if parse_youtube_video_id(f"https://www.youtube.com/watch?v={video_id}") != video_id:
+        raise DownloaderConfigError(
+            "recovery_video_id_invalid",
+            "Recovery requires an explicit valid 11-character YouTube video ID.",
+        )
+    if not isinstance(title, str) or not title.strip():
+        raise DownloaderConfigError(
+            "recovery_title_invalid",
+            "Recovery requires the explicit non-empty title verified in automation state.",
+        )
+
+    directory = (
+        _configured_import_directory()
+        if download_dir is None
+        else Path(download_dir).expanduser().resolve()
+    )
+    source = Path(source_path).expanduser().absolute()
+    validation_error = _anonymous_mp4_validation_error(
+        source,
+        directory,
+        minimum_file_size=minimum_file_size,
+    )
+    if validation_error is not None:
+        raise DownloaderConfigError(
+            "recovery_source_invalid",
+            "The explicit recovery source is not a safe complete anonymous MP4: "
+            f"{validation_error}",
+        )
+    existing = find_existing_download(
+        directory,
+        video_id,
+        minimum_file_size=minimum_file_size,
+    )
+    if existing is not None and existing != source:
+        raise DownloaderConfigError(
+            "recovery_destination_exists",
+            f"A complete finalized MP4 already exists for {video_id}: {existing}",
+        )
+    video = PlaylistVideo(
+        video_id=video_id,
+        title=title.strip(),
+        url=f"https://www.youtube.com/watch?v={video_id}",
+        position=0,
+    )
+    return _atomic_finalize_download(
+        source,
+        directory,
+        video,
+        minimum_file_size=minimum_file_size,
+        trusted_mp4=True,
+    )
 
 
 def _environment_path(
@@ -1151,6 +1264,94 @@ def _is_download_candidate(path: Path) -> bool:
     return (
         not path.name.startswith(".")
         and path.suffix.casefold() == ".mp4"
+    )
+
+
+def _is_qualifying_anonymous_mp4(
+    path: Path,
+    download_dir: Path,
+    *,
+    minimum_file_size: int,
+) -> bool:
+    return (
+        _anonymous_mp4_validation_error(
+            path,
+            download_dir,
+            minimum_file_size=minimum_file_size,
+        )
+        is None
+    )
+
+
+def _anonymous_mp4_validation_error(
+    path: Path,
+    download_dir: Path,
+    *,
+    minimum_file_size: int,
+) -> str | None:
+    if _ANONYMOUS_DOWNLOAD_NAME.fullmatch(path.name) is None:
+        return "the filename is not a bare UUID"
+    try:
+        directory = download_dir.expanduser().resolve(strict=True)
+        candidate = path.expanduser().absolute()
+        if candidate.parent.resolve(strict=True) != directory:
+            return "the file is not directly inside the configured download directory"
+        if candidate.is_symlink():
+            return "symbolic links are not accepted"
+        candidate_stat = candidate.lstat()
+        if not stat.S_ISREG(candidate_stat.st_mode):
+            return "the path is not a regular file"
+        if candidate.resolve(strict=True).parent != directory:
+            return "the resolved path escapes the configured download directory"
+        if candidate_stat.st_size <= minimum_file_size:
+            return "the file does not exceed the configured minimum size"
+        if _has_incomplete_companion(candidate):
+            return "a .crdownload companion still exists"
+        if not _has_mp4_ftyp_signature(candidate):
+            return "the first 32 bytes do not contain a compatible MP4 ftyp box"
+    except OSError as exc:
+        return f"the file could not be safely inspected: {exc}"
+    return None
+
+
+def _has_mp4_ftyp_signature(path: Path) -> bool:
+    try:
+        with path.open("rb") as source:
+            header = source.read(64)
+    except OSError:
+        return False
+    search_end = min(len(header) - 8, 32)
+    for type_offset in range(4, max(search_end + 1, 4)):
+        if header[type_offset : type_offset + 4] != b"ftyp":
+            continue
+        box_start = type_offset - 4
+        box_size = int.from_bytes(header[box_start:type_offset], "big")
+        if box_size < 16:
+            continue
+        brand_start = type_offset + 4
+        brand_end = min(box_start + box_size, len(header))
+        if brand_start + 8 > brand_end:
+            continue
+        brands = [header[brand_start : brand_start + 4]]
+        brands.extend(
+            header[offset : offset + 4]
+            for offset in range(brand_start + 8, brand_end - 3, 4)
+        )
+        if any(_is_mp4_compatible_brand(brand) for brand in brands):
+            return True
+    return False
+
+
+def _is_mp4_compatible_brand(brand: bytes) -> bool:
+    return (
+        brand in _MP4_COMPATIBLE_BRANDS
+        or len(brand) == 4
+        and (
+            brand.startswith(b"iso")
+            and brand[3:4] in b"23456789"
+            or brand.startswith(b"mp4")
+            and brand[3:4].isdigit()
+        )
     )
 
 
@@ -1576,6 +1777,28 @@ def _events_matching_candidate(
     return resolved if not event_names and len(resolved) == 1 else []
 
 
+def _download_ambiguous_error(
+    candidates: Iterable[Path],
+    *,
+    description: str,
+) -> DownloaderRetryableError:
+    safe_names = ", ".join(
+        json.dumps(
+            _redact_sensitive_text(path.name),
+            ensure_ascii=False,
+        )
+        for path in sorted(
+            candidates,
+            key=lambda candidate: candidate.name.casefold(),
+        )
+    )
+    return DownloaderRetryableError(
+        "download_ambiguous",
+        f"Multiple {description} created or changed after the format click became "
+        f"stable: {safe_names}. No candidate was selected; retry the download.",
+    )
+
+
 def _is_changed_download_file(
     path: Path,
     stamp: FileSnapshot,
@@ -1787,6 +2010,23 @@ def _safe_page_url(page: Any | None) -> str:
     return raw_url.split("?", 1)[0].split("#", 1)[0]
 
 
+def _require_requested_video_id(page: Any, requested_video_id: str) -> None:
+    try:
+        page_url = str(page.url)
+    except Exception:
+        page_url = ""
+    actual_video_id = parse_youtube_video_id(page_url)
+    if actual_video_id == requested_video_id:
+        return
+    actual = actual_video_id or "unavailable"
+    raise DownloaderRetryableError(
+        "video_id_mismatch",
+        f"YouTube resolved requested video {requested_video_id} to {actual} "
+        f"({_safe_page_url(page)}). The playlist may be stale; retry discovery before "
+        "downloading.",
+    )
+
+
 def _bounded_page_text(page: Any | None, limit: int) -> str:
     if page is None:
         return "unavailable"
@@ -1905,6 +2145,7 @@ __all__ = [
     "locate_edge_extension",
     "locate_microsoft_edge",
     "poll_for_completed_download",
+    "recover_anonymous_download",
     "sanitize_windows_title",
     "select_download_format",
     "snapshot_download_directory",

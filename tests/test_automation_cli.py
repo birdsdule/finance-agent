@@ -159,6 +159,39 @@ def test_setup_browser_cli_passes_timeout_and_prints_typed_result(
     )
 
 
+def test_recover_download_cli_requires_explicit_identity_and_path(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    source = tmp_path / "016a405b-1349-4608-af04-166f53279f2f"
+    finalized = tmp_path / "JmAgOc0hTwQ_State title.mp4"
+    calls = []
+    monkeypatch.setattr(
+        automation,
+        "recover_anonymous_download",
+        lambda path, video_id, title: calls.append((path, video_id, title)) or finalized,
+    )
+
+    assert cli.main(
+        [
+            "automate",
+            "recover-download",
+            "--path",
+            str(source),
+            "--video-id",
+            "JmAgOc0hTwQ",
+            "--title",
+            "State title",
+        ]
+    ) == 0
+
+    assert calls == [(source, "JmAgOc0hTwQ", "State title")]
+    assert capsys.readouterr().out == (
+        f"recover-download: finalized video=JmAgOc0hTwQ path={finalized}\n"
+    )
+
+
 def test_setup_browser_cli_prints_normal_edge_setup_instructions(
     tmp_path,
     monkeypatch,

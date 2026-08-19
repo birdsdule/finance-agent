@@ -353,6 +353,27 @@ def cmd_automate_setup_browser(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_automate_recover_download(args: argparse.Namespace) -> int:
+    """Adopt one explicitly identified complete anonymous Edge MP4."""
+    from .automation import DownloaderError, recover_anonymous_download, safe_error_message
+
+    try:
+        result = recover_anonymous_download(args.path, args.video_id, args.title)
+    except DownloaderError as exc:
+        print(
+            f"recover-download: {exc.code}: {safe_error_message(exc)}",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception:
+        print("recover-download: unexpected failure", file=sys.stderr)
+        return 1
+    print(
+        f"recover-download: finalized video={args.video_id} path={result}"
+    )
+    return 0
+
+
 def _print_browser_setup_instructions(profile_dir: Path | None) -> None:
     print(f"profile={profile_dir or '-'}")
     print("1. Install the Video downloader extension from the opened Edge Add-ons page.")
@@ -613,6 +634,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum Playwright verification wait (default: 2)",
     )
     setup_browser.set_defaults(func=cmd_automate_setup_browser)
+
+    recover_download = automate.add_parser(
+        "recover-download",
+        help="finalize one explicit complete anonymous Edge MP4",
+    )
+    recover_download.add_argument(
+        "--path",
+        type=Path,
+        required=True,
+        help="exact bare-UUID file path in the configured import directory",
+    )
+    recover_download.add_argument(
+        "--video-id",
+        required=True,
+        help="exact 11-character YouTube video ID verified in automation state",
+    )
+    recover_download.add_argument(
+        "--title",
+        required=True,
+        help="exact video title verified in automation state",
+    )
+    recover_download.set_defaults(func=cmd_automate_recover_download)
 
     install_task = automate.add_parser(
         "install-task",
