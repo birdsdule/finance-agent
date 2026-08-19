@@ -6,6 +6,7 @@ from distillation_kol import config
 from distillation_kol.automation import AutomationState, PlaylistVideo, VideoRecord, VideoStatus
 from distillation_kol.automation.playlist import (
     MAIN_CONTENT_SELECTOR,
+    PLAYLIST_TITLE_SELECTOR,
     WATCH_LINK_SELECTOR,
     discover_playlist_videos,
     parse_playlist_anchors,
@@ -109,19 +110,18 @@ def test_anchor_parsing_keeps_real_first_metadata_over_generic_or_shorter_duplic
     assert entries[0].position == 0
 
 
-def test_anchor_parsing_keeps_best_available_generic_fallback():
+def test_anchor_parsing_rejects_playback_actions_without_a_real_entry():
     anchors = [
         {"href": "/watch?v=AAAAAAAAAAA&list=PL123", "title": " \t "},
         {"href": "/watch?v=AAAAAAAAAAA&index=1", "title": "播放全部"},
         {"href": "/watch?v=AAAAAAAAAAA&index=2", "title": "Play all"},
+        {"href": "/watch?v=BBBBBBBBBBB&index=3", "ariaLabel": "随机播放"},
+        {"href": "/watch?v=CCCCCCCCCCC&index=4", "text": "Shuffle"},
     ]
 
     entries = parse_playlist_anchors(anchors, limit=10)
 
-    assert len(entries) == 1
-    assert entries[0].title == "播放全部"
-    assert entries[0].url == "https://www.youtube.com/watch?v=AAAAAAAAAAA&index=1"
-    assert entries[0].position == 0
+    assert entries == []
 
 
 def test_anchor_parsing_deduplicates_preserves_order_and_caps_unique_entries():
@@ -160,8 +160,9 @@ def test_anchor_title_prefers_meaningful_aria_label_over_generic_title_attribute
 
 
 class FakePage:
-    def __init__(self, anchors):
+    def __init__(self, anchors, *, playlist_title_selector_available=True):
         self.anchors = anchors
+        self.playlist_title_selector_available = playlist_title_selector_available
         self.goto_call = None
         self.wait_calls = []
         self.extract_selector = None
@@ -171,16 +172,29 @@ class FakePage:
 
     def wait_for_selector(self, selector, **kwargs):
         self.wait_calls.append((selector, kwargs))
+        if (
+            selector == PLAYLIST_TITLE_SELECTOR
+            and not self.playlist_title_selector_available
+        ):
+            raise TimeoutError("playlist title selector not found")
 
     def eval_on_selector_all(self, selector, expression):
         self.extract_selector = selector
         assert "getAttribute" in expression
         assert 'getAttribute("aria-label")' in expression
         assert "textContent" in expression
+        assert 'getAttribute("class")' in expression
+        if selector == PLAYLIST_TITLE_SELECTOR:
+            return [
+                anchor
+                for anchor in self.anchors
+                if "ytLockupMetadataViewModelTitle"
+                in str(anchor.get("className", ""))
+            ]
         return self.anchors
 
 
-def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
+def test_page_discovery_uses_playlist_title_anchors_and_configured_cap(tmp_path):
     settings = config.load_automation_settings(
         {
             "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
@@ -192,10 +206,68 @@ def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
     )
     page = FakePage(
         [
-            {"href": "/watch?v=AAAAAAAAAAA", "title": "Newest"},
-            {"href": "/watch?v=AAAAAAAAAAA", "title": "Duplicate"},
-            {"href": "/watch?v=BBBBBBBBBBB", "title": "Second"},
-            {"href": "/watch?v=CCCCCCCCCCC", "title": "Beyond cap"},
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123",
+                "ariaLabel": "全部播放",
+                "text": "全部播放",
+                "className": "yt-simple-endpoint",
+            },
+            {
+                "href": "/watch?v=ZZZZZZZZZZZ&list=PL123",
+                "ariaLabel": "随机播放",
+                "text": "随机播放",
+                "className": "yt-simple-endpoint",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123",
+                "title": "Playlist name",
+                "text": "Playlist name",
+                "className": "yt-simple-endpoint ytd-playlist-header-renderer",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "ariaLabel": "美股 AI数据中心违约风险一览！",
+                "className": "yt-simple-endpoint ytd-thumbnail",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "text": "23:00",
+                "className": "yt-simple-endpoint time-status",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "ariaLabel": (
+                    "美股 AI数据中心违约风险一览！长债收益率19年新高！"
+                    "SPY、QQQ、SOXX 、SMH重要位置！HD维持前瞻！"
+                ),
+                "text": (
+                    "美股 AI数据中心违约风险一览！长债收益率19年新高！"
+                    "SPY、QQQ、SOXX 、SMH重要位置！HD维持前瞻！"
+                ),
+                "className": "ytLockupMetadataViewModelTitle",
+            },
+            {
+                "href": "/watch?v=Am7QxgzrUek&list=PL123&index=2",
+                "text": "18:42",
+                "className": "yt-simple-endpoint time-status",
+            },
+            {
+                "href": "/watch?v=Am7QxgzrUek&list=PL123&index=2",
+                "ariaLabel": (
+                    "美股 对冲基金最新仓位，软件VS半导体！SOXX、IGV、QQQ！"
+                    "META、MSFT正常回撤！"
+                ),
+                "text": (
+                    "美股 对冲基金最新仓位，软件VS半导体！SOXX、IGV、QQQ！"
+                    "META、MSFT正常回撤！"
+                ),
+                "className": "ytLockupMetadataViewModelTitle",
+            },
+            {
+                "href": "/watch?v=CCCCCCCCCCC&list=PL123&index=3",
+                "title": "Beyond cap",
+                "className": "ytLockupMetadataViewModelTitle",
+            },
         ]
     )
 
@@ -206,11 +278,87 @@ def test_page_discovery_uses_stable_href_selector_and_configured_cap(tmp_path):
     assert page.goto_call[1]["timeout"] == 45_000
     assert [call[0] for call in page.wait_calls] == [
         MAIN_CONTENT_SELECTOR,
-        WATCH_LINK_SELECTOR,
+        PLAYLIST_TITLE_SELECTOR,
     ]
     assert [call[1]["timeout"] for call in page.wait_calls] == [75_000, 75_000]
+    assert page.extract_selector == PLAYLIST_TITLE_SELECTOR
+    assert [entry.video_id for entry in entries] == ["JmAgOc0hTwQ", "Am7QxgzrUek"]
+    assert [entry.position for entry in entries] == [0, 1]
+    assert [entry.title for entry in entries] == [
+        (
+            "美股 AI数据中心违约风险一览！长债收益率19年新高！"
+            "SPY、QQQ、SOXX 、SMH重要位置！HD维持前瞻！"
+        ),
+        (
+            "美股 对冲基金最新仓位，软件VS半导体！SOXX、IGV、QQQ！"
+            "META、MSFT正常回撤！"
+        ),
+    ]
+
+
+def test_page_discovery_fallback_rejects_controls_thumbnails_and_durations(tmp_path):
+    settings = config.load_automation_settings(
+        {
+            "DKOL_AUTOMATION_ROOT": str(tmp_path / "automation"),
+            "DKOL_AUTOMATION_PLAYLIST_SCAN_LIMIT": "10",
+            "DKOL_AUTOMATION_SELECTOR_WAIT_SECONDS": "5",
+        },
+        project_root=tmp_path,
+    )
+    page = FakePage(
+        [
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123",
+                "text": "全部播放",
+            },
+            {
+                "href": "/watch?v=ZZZZZZZZZZZ&list=PL123&index=99",
+                "ariaLabel": "Shuffle",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123",
+                "title": "Playlist name",
+                "className": "ytd-playlist-header-renderer playlist-title",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "ariaLabel": "Newest market update",
+                "className": "ytd-thumbnail",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "text": "23:00",
+            },
+            {
+                "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
+                "text": "Newest market update",
+            },
+            {
+                "href": "/watch?v=Am7QxgzrUek&list=PL123",
+                "ariaLabel": "Second market update",
+                "text": "Second market update",
+            },
+            {
+                "href": "/watch?v=BBBBBBBBBBB&list=PL123",
+                "text": "Weak text-only metadata",
+            },
+        ],
+        playlist_title_selector_available=False,
+    )
+
+    entries = discover_playlist_videos(page, settings)
+
+    assert [call[0] for call in page.wait_calls] == [
+        MAIN_CONTENT_SELECTOR,
+        PLAYLIST_TITLE_SELECTOR,
+        WATCH_LINK_SELECTOR,
+    ]
     assert page.extract_selector == WATCH_LINK_SELECTOR
-    assert [entry.video_id for entry in entries] == ["AAAAAAAAAAA", "BBBBBBBBBBB"]
+    assert [entry.video_id for entry in entries] == ["JmAgOc0hTwQ", "Am7QxgzrUek"]
+    assert [entry.title for entry in entries] == [
+        "Newest market update",
+        "Second market update",
+    ]
 
 
 def test_first_empty_state_selects_newest_only_without_creating_history():

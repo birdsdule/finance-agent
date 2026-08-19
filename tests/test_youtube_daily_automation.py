@@ -782,6 +782,7 @@ def test_format_unavailable_persists_dedicated_nonretryable_status(
     [
         (VideoStatus.DISCOVERED, VideoStatus.DISCOVERED, None),
         (VideoStatus.FAILED, VideoStatus.FAILED, "previous download failed"),
+        (VideoStatus.DOWNLOADED, VideoStatus.COMPLETED, None),
     ],
 )
 def test_discovery_refreshes_generic_record_metadata_without_resetting_status(

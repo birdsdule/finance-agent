@@ -574,8 +574,6 @@ def _refresh_discovered_video_metadata(
         for entry in entries
         if (
             (record := state.videos.get(entry.video_id)) is not None
-            and record.final_status
-            not in {VideoStatus.COMPLETED, VideoStatus.COMPLETED_WITH_ERRORS}
             and is_generic_playlist_title(record.title)
             and not is_generic_playlist_title(entry.title)
         )
@@ -590,8 +588,6 @@ def _refresh_discovered_video_metadata(
             record = videos.get(video_id)
             if (
                 record is None
-                or record.final_status
-                in {VideoStatus.COMPLETED, VideoStatus.COMPLETED_WITH_ERRORS}
                 or not is_generic_playlist_title(record.title)
                 or is_generic_playlist_title(entry.title)
             ):

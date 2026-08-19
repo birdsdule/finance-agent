@@ -14,11 +14,34 @@ from .. import config
 from . import PlaylistVideo, VideoStatus
 from .state import AutomationState, VideoRecord
 
+PLAYLIST_TITLE_SELECTOR = (
+    'a.ytLockupMetadataViewModelTitle[href*="/watch?v="]'
+)
 WATCH_LINK_SELECTOR = 'a[href*="/watch?v="]'
 MAIN_CONTENT_SELECTOR = "main, ytd-browse"
 YOUTUBE_ORIGIN = "https://www.youtube.com"
 _VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
-_GENERIC_PLAYLIST_TITLES = frozenset({"play", "play all", "播放全部"})
+_DURATION_ONLY_PATTERN = re.compile(r"\d{1,3}:\d{2}(?::\d{2})?")
+_GENERIC_PLAYLIST_TITLES = frozenset(
+    {
+        "play",
+        "play all",
+        "random play",
+        "shuffle",
+        "全部播放",
+        "播放全部",
+        "随机播放",
+    }
+)
+_PLAYLIST_ENTRY_TITLE_CLASS = "ytlockupmetadataviewmodeltitle"
+_NON_ENTRY_CLASS_MARKERS = (
+    "content-image",
+    "playlist-header",
+    "playlist-title",
+    "thumbnail",
+    "time-status",
+    "ytd-playlist-header-renderer",
+)
 
 
 class PlaylistAnchor(TypedDict, total=False):
@@ -26,6 +49,7 @@ class PlaylistAnchor(TypedDict, total=False):
     title: str
     ariaLabel: str
     text: str
+    className: str
 
 
 class PlaylistPage(Protocol):
@@ -89,6 +113,8 @@ def parse_playlist_anchors(
         if video_id is None:
             continue
         title = _playlist_anchor_title(anchor)
+        if not _is_playlist_entry_anchor(anchor, raw_href, title):
+            continue
         url = _absolute_watch_url(raw_href)
         existing_position = positions.get(video_id)
         if existing_position is not None:
@@ -113,7 +139,11 @@ def is_generic_playlist_title(title: object) -> bool:
     if not isinstance(title, str):
         return True
     normalized = " ".join(title.split()).casefold()
-    return not normalized or normalized in _GENERIC_PLAYLIST_TITLES
+    return (
+        not normalized
+        or normalized in _GENERIC_PLAYLIST_TITLES
+        or _DURATION_ONLY_PATTERN.fullmatch(normalized) is not None
+    )
 
 
 def _playlist_anchor_title(anchor: Mapping[str, object]) -> str:
@@ -136,6 +166,52 @@ def _playlist_title_quality(title: str) -> int:
     return 1 if is_generic_playlist_title(title) else 2
 
 
+def _is_playlist_entry_anchor(
+    anchor: Mapping[str, object],
+    href: str,
+    title: str,
+) -> bool:
+    class_name = _anchor_class_name(anchor)
+    if any(marker in class_name for marker in _NON_ENTRY_CLASS_MARKERS):
+        return False
+    if is_generic_playlist_title(title):
+        return False
+    if _PLAYLIST_ENTRY_TITLE_CLASS in class_name:
+        return True
+    if _has_explicit_playlist_index(href):
+        return True
+    return _has_strong_title_metadata(anchor)
+
+
+def _anchor_class_name(anchor: Mapping[str, object]) -> str:
+    raw_class_name = anchor.get("className")
+    if not isinstance(raw_class_name, str):
+        raw_class_name = anchor.get("class")
+    return raw_class_name.casefold() if isinstance(raw_class_name, str) else ""
+
+
+def _has_explicit_playlist_index(href: str) -> bool:
+    try:
+        indexes = parse_qs(
+            urlparse(href).query,
+            keep_blank_values=True,
+        ).get("index", [])
+    except ValueError:
+        return False
+    return any(index.isdigit() and int(index) > 0 for index in indexes)
+
+
+def _has_strong_title_metadata(anchor: Mapping[str, object]) -> bool:
+    return any(
+        isinstance(value, str) and not is_generic_playlist_title(value)
+        for value in (
+            anchor.get("title"),
+            anchor.get("ariaLabel"),
+            anchor.get("aria-label"),
+        )
+    )
+
+
 def discover_playlist_videos(
     page: PlaylistPage,
     settings: config.AutomationSettings | None = None,
@@ -152,18 +228,30 @@ def discover_playlist_videos(
         state="attached",
         timeout=resolved.selector_wait_seconds * 1000,
     )
-    page.wait_for_selector(
-        WATCH_LINK_SELECTOR,
-        state="attached",
-        timeout=resolved.selector_wait_seconds * 1000,
-    )
+    selector = PLAYLIST_TITLE_SELECTOR
+    try:
+        page.wait_for_selector(
+            selector,
+            state="attached",
+            timeout=resolved.selector_wait_seconds * 1000,
+        )
+    except Exception as exc:
+        if type(exc).__name__ != "TimeoutError":
+            raise
+        selector = WATCH_LINK_SELECTOR
+        page.wait_for_selector(
+            selector,
+            state="attached",
+            timeout=resolved.selector_wait_seconds * 1000,
+        )
     anchors = page.eval_on_selector_all(
-        WATCH_LINK_SELECTOR,
+        selector,
         """elements => elements.map(element => ({
             href: element.getAttribute("href") || "",
             title: (element.getAttribute("title") || "").trim(),
             ariaLabel: (element.getAttribute("aria-label") || "").trim(),
-            text: (element.textContent || "").trim()
+            text: (element.textContent || "").trim(),
+            className: (element.getAttribute("class") || "").trim()
         }))""",
     )
     if not isinstance(anchors, list):
@@ -293,6 +381,7 @@ def _parse_timestamp(value: str) -> datetime | None:
 
 __all__ = [
     "MAIN_CONTENT_SELECTOR",
+    "PLAYLIST_TITLE_SELECTOR",
     "WATCH_LINK_SELECTOR",
     "PlaylistAnchor",
     "discover_playlist_videos",
