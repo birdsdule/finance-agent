@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -62,6 +62,22 @@ def test_task_xml_uses_v14_namespace_and_includes_final_daily_opportunity(tmp_pa
     assert _find_text(trigger, "task:Repetition/task:StopAtDurationEnd") == "false"
     assert _find_text(trigger, "task:ScheduleByDay/task:DaysInterval") == "1"
     assert _find_text(trigger, "task:Enabled") == "true"
+
+
+def test_task_xml_preserves_local_utc_offset_for_unified_scheduler(tmp_path):
+    local_tz = timezone(timedelta(hours=8))
+    root = _parse(
+        scheduler.generate_scheduled_task_xml(
+            _settings(tmp_path),
+            now=datetime(2026, 8, 20, 9, 45, tzinfo=local_tz),
+            user_sid=USER_SID,
+        )
+    )
+
+    assert _find_text(
+        root,
+        "task:Triggers/task:CalendarTrigger/task:StartBoundary",
+    ) == "2026-08-20T10:00:00+08:00"
 
 
 @pytest.mark.parametrize(

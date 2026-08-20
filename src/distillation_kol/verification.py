@@ -942,7 +942,9 @@ def render_verification_markdown(result: VerificationResult) -> str:
 
     detail_sources = _rendered_detail_sources(result)
     if detail_sources:
-        lines.extend(["", "<details>", "<summary>搜索证据详情</summary>", ""])
+        # Keep cached/CLI output as pure Markdown. Streamlit does not render raw
+        # <details> consistently and can expose a stray closing tag on the page.
+        lines.extend(["", "### 搜索证据详情", ""])
         for source in detail_sources:
             lines.append(
                 f"- **{source.id} · {source.authority_tier.value} · {source.domain}** "
@@ -953,7 +955,6 @@ def render_verification_markdown(result: VerificationResult) -> str:
                     else ""
                 )
             )
-        lines.extend(["", "</details>"])
     return "\n".join(lines).strip()
 
 

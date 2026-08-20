@@ -290,7 +290,11 @@ def _append_schedule_triggers(
         trigger.insert(0, repetition)
 
     if repeated_minutes != window_minutes:
-        final_boundary = datetime.combine(start_boundary.date(), settings.daily_end)
+        final_boundary = datetime.combine(
+            start_boundary.date(),
+            settings.daily_end,
+            tzinfo=start_boundary.tzinfo,
+        )
         _calendar_trigger(parent, final_boundary)
 
 
@@ -310,11 +314,20 @@ def _next_start_boundary(
     settings: config.AutomationSettings,
     now: datetime | None,
 ) -> datetime:
-    current = datetime.now() if now is None else now
-    if current.tzinfo is not None:
-        current = current.astimezone().replace(tzinfo=None)
-    boundary = datetime.combine(current.date(), settings.daily_start)
-    end_boundary = datetime.combine(current.date(), settings.daily_end)
+    # Task Scheduler's unified engine treats a boundary without an offset as UTC
+    # on this host. Preserve the local offset so 10:00 means 10:00 local time.
+    current = datetime.now().astimezone() if now is None else now
+    local_tz = current.tzinfo
+    boundary = datetime.combine(
+        current.date(),
+        settings.daily_start,
+        tzinfo=local_tz,
+    )
+    end_boundary = datetime.combine(
+        current.date(),
+        settings.daily_end,
+        tzinfo=local_tz,
+    )
     if current > end_boundary:
         boundary += timedelta(days=1)
     return boundary

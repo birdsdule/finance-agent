@@ -594,8 +594,9 @@ def test_rendering_limits_source_details_to_relevant_deduplicated_evidence():
     )
 
     markdown = verification.render_verification_markdown(result)
-    details = markdown.split("<details>", 1)[1]
+    details = markdown.split("### 搜索证据详情", 1)[1]
 
+    assert "<details>" not in markdown and "</details>" not in markdown
     assert "**E1 " in details
     assert "**E2 " in details and "**E3 " in details
     assert "**E4 " not in details
