@@ -238,7 +238,7 @@ def test_page_discovery_uses_playlist_title_anchors_and_configured_cap(tmp_path)
                 "href": "/watch?v=JmAgOc0hTwQ&list=PL123&index=1",
                 "ariaLabel": (
                     "美股 AI数据中心违约风险一览！长债收益率19年新高！"
-                    "SPY、QQQ、SOXX 、SMH重要位置！HD维持前瞻！"
+                    "SPY、QQQ、SOXX 、SMH重要位置！HD维持前瞻！ 23分钟"
                 ),
                 "text": (
                     "美股 AI数据中心违约风险一览！长债收益率19年新高！"

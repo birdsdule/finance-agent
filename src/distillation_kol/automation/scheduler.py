@@ -673,7 +673,13 @@ try {
 }
 function Convert-TaskDate($value) {
     if ($null -eq $value -or $value.Year -le 1900) { return $null }
-    return $value.ToString("o")
+    # Schedule.Service exposes trigger/run times as UTC values without a useful
+    # DateTime kind. Convert explicitly so CLI/dashboard show local wall time.
+    $utc = [DateTime]::SpecifyKind($value, [DateTimeKind]::Utc)
+    return [TimeZoneInfo]::ConvertTimeFromUtc(
+        $utc,
+        [TimeZoneInfo]::Local
+    ).ToString("o")
 }
 $states = @("Unknown", "Disabled", "Queued", "Ready", "Running")
 $stateNumber = [int]$task.State

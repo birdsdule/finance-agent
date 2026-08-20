@@ -148,7 +148,9 @@ def is_generic_playlist_title(title: object) -> bool:
 
 def _playlist_anchor_title(anchor: Mapping[str, object]) -> str:
     fallback = ""
-    for key in ("title", "ariaLabel", "aria-label", "text"):
+    # YouTube's aria-label appends duration ("... 23分钟"); visible title text
+    # is the canonical filename/report label for playlist entry anchors.
+    for key in ("title", "text", "ariaLabel", "aria-label"):
         raw_title = anchor.get(key)
         title = raw_title.strip() if isinstance(raw_title, str) else ""
         if not title:

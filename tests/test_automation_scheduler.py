@@ -517,6 +517,7 @@ def test_status_parses_locale_independent_json_and_uses_task_name_environment(
     args, kwargs = calls[0]
     assert Path(args[0]).name.casefold() == "powershell.exe"
     assert "-NonInteractive" in args
+    assert "ConvertTimeFromUtc" in args[-1]
     assert kwargs["env"]["DKOL_SCHEDULER_TASK_NAME"] == task_name
     assert kwargs["check"] is False
 
