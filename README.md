@@ -26,3 +26,17 @@ pip install -e ".[dev]"
 ```bash
 pytest
 ```
+
+## 每日简报与事实核验
+
+```bash
+# 新生成的基础简报默认继续核验客观事实；意见、目标价和技术点位不会被评分
+dkol brief --kol yt_blogger --date 2026-08-18
+dkol brief --kol yt_blogger --date 2026-08-18 --no-verify
+
+# 仅重新核验已缓存的基础简报，不重新生成简报
+dkol verify-brief --kol yt_blogger --date 2026-08-18 --force
+```
+
+核验缓存独立保存在 `data/briefing_verifications/<db-hash>/`。设置
+`TAVILY_API_KEY` 后才会执行联网搜索；搜索失败不会覆盖或删除基础简报。

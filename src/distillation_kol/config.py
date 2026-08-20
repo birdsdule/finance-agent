@@ -29,6 +29,12 @@ CONSULT_DIR = Path(os.getenv("DKOL_CONSULT_DIR", ROOT / "consults"))
 # Persistent daily-briefing cache (gitignored via data/). Generated once per
 # (database, kol, day), then read back so repeated views don't re-hit the LLM.
 BRIEF_CACHE_DIR = Path(os.getenv("DKOL_BRIEF_CACHE_DIR", DATA_DIR / "briefings"))
+# Independent cache for network fact verification. Numeric settings are parsed
+# lazily by load_verification_settings() so malformed environment values cannot
+# break unrelated commands during config import.
+VERIFICATION_CACHE_DIR = Path(
+    os.getenv("DKOL_VERIFICATION_CACHE_DIR", DATA_DIR / "briefing_verifications")
+)
 # Dashboard import center: scan a local drop folder and persist background job state.
 IMPORT_DIR = Path(os.getenv("DKOL_IMPORT_DIR", Path.home() / "Downloads" / "rhino"))
 IMPORT_SETTINGS_FILE = DATA_DIR / "import_center.json"
@@ -89,6 +95,41 @@ class AutomationSettings:
         ``chromium_profile_dir`` remains as a deprecated compatibility alias.
         """
         return self.chromium_profile_dir
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationSettings:
+    cache_dir: Path
+    max_claims: int
+    max_results: int
+
+
+def _bounded_env_int(
+    environ: Mapping[str, str],
+    name: str,
+    default: int,
+    maximum: int,
+) -> int:
+    try:
+        value = int(environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return default
+    return min(value, maximum)
+
+
+def load_verification_settings(
+    environ: Mapping[str, str] | None = None,
+) -> VerificationSettings:
+    """Load bounded verification settings without making config import fragile."""
+    env = os.environ if environ is None else environ
+    cache_dir = Path(env.get("DKOL_VERIFICATION_CACHE_DIR", str(VERIFICATION_CACHE_DIR)))
+    return VerificationSettings(
+        cache_dir=cache_dir,
+        max_claims=_bounded_env_int(env, "DKOL_VERIFICATION_MAX_CLAIMS", 8, 8),
+        max_results=_bounded_env_int(env, "DKOL_VERIFICATION_MAX_RESULTS", 4, 4),
+    )
 
 
 def _positive_int(env: Mapping[str, str], setting: str, default: int) -> int:

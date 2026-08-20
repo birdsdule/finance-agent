@@ -23,6 +23,12 @@ from .import_center import (
 )
 from .pipeline import distill_report, ingest_days
 from .report import write_consult
+from .verification import (
+    VerificationResult,
+    VerificationStatus,
+    verification_cache_paths,
+    verify_briefing,
+)
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +90,16 @@ def _save_briefing(
     )
 
 
+def _save_verification(
+    kol_id: str,
+    day: date,
+    db_path: str | Path | None = None,
+) -> tuple[VerificationResult, Path]:
+    result = verify_briefing(kol_id, day, db_path=db_path, force=True)
+    _, markdown_path = verification_cache_paths(kol_id, day, db_path)
+    return result, markdown_path
+
+
 def run_import_job(job_id: str) -> dict[str, Any]:
     job, worker_token = claim_worker_job(job_id)
     db_path = config.resolve_db_path(job.get("db_path"))
@@ -129,10 +145,17 @@ def run_import_job(job_id: str) -> dict[str, Any]:
                 job["errors"].append(f"观点蒸馏失败: {exc}")
             save_worker_job(job, worker_token)
 
-        job["stage"] = "brief"
-        save_worker_job(job, worker_token)
         for day in unique_dates:
-            briefing = {"date": day.isoformat(), "status": "running", "path": None, "error": None}
+            job["stage"] = "brief"
+            briefing = {
+                "date": day.isoformat(),
+                "status": "running",
+                "path": None,
+                "error": None,
+                "verification_status": "pending",
+                "verification_path": None,
+                "verification_error": None,
+            }
             job["briefings"].append(briefing)
             save_worker_job(job, worker_token)
             try:
@@ -142,8 +165,35 @@ def run_import_job(job_id: str) -> dict[str, Any]:
                 briefing["status"] = "completed"
             except Exception as exc:  # noqa: BLE001 - importing/distilling still succeeded
                 briefing["status"] = "failed"
+                briefing["verification_status"] = "skipped"
                 briefing["error"] = str(exc)
                 job["errors"].append(f"{day.isoformat()} 日报生成失败: {exc}")
+            save_worker_job(job, worker_token)
+            if briefing["status"] != "completed":
+                continue
+
+            job["stage"] = "verify"
+            briefing["verification_status"] = "running"
+            save_worker_job(job, worker_token)
+            try:
+                verification, verification_path = _save_verification(
+                    job["kol_id"],
+                    day,
+                    db_path=db_path,
+                )
+                briefing["verification_status"] = verification.status.value
+                briefing["verification_path"] = str(verification_path)
+                if verification.status is not VerificationStatus.COMPLETED:
+                    detail = "; ".join(issue.message for issue in verification.errors)
+                    detail = detail or verification.status.value
+                    briefing["verification_error"] = detail
+                    job["errors"].append(
+                        f"{day.isoformat()} 日报交叉验证未完整完成: {detail}"
+                    )
+            except Exception as exc:  # noqa: BLE001 - base briefing remains available
+                briefing["verification_status"] = VerificationStatus.FAILED.value
+                briefing["verification_error"] = str(exc)
+                job["errors"].append(f"{day.isoformat()} 日报交叉验证失败: {exc}")
             save_worker_job(job, worker_token)
 
         all_files_failed = bool(job["files"]) and all(

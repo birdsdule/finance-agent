@@ -46,6 +46,11 @@ from distillation_kol.import_center import (
     start_import_job,
 )
 from distillation_kol.store import Store
+from distillation_kol.verification import (
+    VerificationStatus,
+    load_cached_verification,
+    verify_briefing,
+)
 
 STANCE_SCORE = {"bullish": 1, "bearish": -1, "neutral": 0, "na": 0}
 STANCE_TEXT = {"bullish": "看多", "bearish": "看空", "neutral": "中性", "na": "—"}
@@ -383,6 +388,51 @@ def _render_briefing_tab(kol_id: str, db_path: Path) -> None:
     st.markdown(text)
     st.download_button("⬇️ 下载简报 Markdown", text,
                        file_name=f"{kol_id}_{day.isoformat()}_brief.md", mime="text/markdown")
+    _render_verification_section(kol_id, day, db_path)
+
+
+def _render_verification_section(kol_id: str, day, db_path: Path) -> None:
+    cached = None
+    cache_error: Exception | None = None
+    try:
+        cached = load_cached_verification(kol_id, day, db_path=db_path)
+    except Exception as exc:  # noqa: BLE001 - verification is isolated from the base page
+        cache_error = exc
+        st.error(f"无法读取交叉验证缓存：{exc}")
+
+    button_label = "重新核验" if cached is not None or cache_error is not None else "生成交叉验证"
+    run_verification = st.button(
+        button_label,
+        key=f"verify-briefing-{kol_id}-{day.isoformat()}-{config.db_path_hash(db_path)}",
+    )
+    result = cached
+    if run_verification:
+        try:
+            with st.spinner("正在逐条搜索并交叉验证…"):
+                result = verify_briefing(
+                    kol_id,
+                    day,
+                    db_path=db_path,
+                    force=cached is not None or cache_error is not None,
+                )
+        except Exception as exc:  # noqa: BLE001 - keep the base briefing visible
+            st.error(f"交叉验证暂不可用：{exc}")
+            st.info("基础简报未受影响，可稍后单独重新核验。")
+            return
+
+    if result is None:
+        st.info("尚未生成网络交叉验证；点击「生成交叉验证」后会逐条查询客观事实。")
+        return
+    status_text = {
+        VerificationStatus.COMPLETED: "已完成",
+        VerificationStatus.COMPLETED_WITH_ERRORS: "部分完成",
+        VerificationStatus.FAILED: "失败，可重试",
+    }[result.status]
+    completed = result.completed_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+    st.caption(f"交叉验证状态：{status_text} · 完成时间：{completed}")
+    if result.status is VerificationStatus.FAILED:
+        st.error("核验暂不可用；基础简报仍可正常查看。")
+    st.markdown(result.text)
 
 
 def _format_size(size: int) -> str:
@@ -406,6 +456,7 @@ def _render_import_job(job: dict) -> None:
         "ingest": "转写与导入",
         "distill": "蒸馏结构化观点",
         "brief": "生成每日简报",
+        "verify": "网络事实交叉验证",
         "done": "处理结束",
     }
     files = job.get("files", [])

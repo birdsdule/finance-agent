@@ -22,6 +22,17 @@ def _paths(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "IMPORT_SETTINGS_FILE", tmp_path / "settings.json")
     monkeypatch.setattr(config, "IMPORT_JOB_DIR", tmp_path / "jobs")
     monkeypatch.setattr(config, "IMPORT_DIR", tmp_path / "default")
+    monkeypatch.setattr(
+        import_worker,
+        "_save_verification",
+        lambda kol_id, day, db_path=None: (
+            SimpleNamespace(
+                status=import_worker.VerificationStatus.COMPLETED,
+                errors=[],
+            ),
+            tmp_path / f"{day.isoformat()}-verification.md",
+        ),
+    )
 
 
 def test_scan_folder_filters_sorts_and_marks_imported(tmp_path):
@@ -688,6 +699,70 @@ def test_worker_distills_once_and_keeps_briefing_failures(monkeypatch, tmp_path)
     assert [item["status"] for item in result["files"]] == ["imported"] * 3
     assert [item["status"] for item in result["briefings"]] == ["completed", "failed"]
     assert "2026-08-11 日报生成失败: LLM unavailable" in result["errors"]
+
+
+def test_worker_keeps_briefing_when_verification_fails(monkeypatch, tmp_path):
+    _paths(monkeypatch, tmp_path)
+    selected = tmp_path / "selected.txt"
+    selected.write_text("selected", encoding="utf-8")
+    import_center.save_job(
+        {
+            "id": "job-verification-error",
+            "kol_id": "yt_blogger",
+            "status": "queued",
+            "stage": "ingest",
+            "created_at": "2026-08-18T00:00:00+00:00",
+            "pid": None,
+            "files": [
+                {
+                    "path": str(selected),
+                    "name": selected.name,
+                    "status": "pending",
+                    "date": None,
+                    "error": None,
+                }
+            ],
+            "dates": [],
+            "beliefs_added": 0,
+            "briefings": [],
+            "errors": [],
+        }
+    )
+    monkeypatch.setattr(
+        import_worker,
+        "ingest_days",
+        lambda kol_id, files, db_path=None: [date(2026, 8, 18)],
+    )
+    monkeypatch.setattr(
+        import_worker,
+        "distill_report",
+        lambda kol_id, db_path=None: DistillReport(inserted=1),
+    )
+    base_path = tmp_path / "brief.md"
+    monkeypatch.setattr(
+        import_worker,
+        "_save_briefing",
+        lambda kol_id, day, db_path=None: base_path,
+    )
+    monkeypatch.setattr(
+        import_worker,
+        "_save_verification",
+        lambda kol_id, day, db_path=None: (
+            SimpleNamespace(
+                status=import_worker.VerificationStatus.FAILED,
+                errors=[SimpleNamespace(message="Tavily unavailable")],
+            ),
+            tmp_path / "verification.md",
+        ),
+    )
+
+    result = import_worker.run_import_job("job-verification-error")
+
+    assert result["status"] == "completed_with_errors"
+    assert result["briefings"][0]["status"] == "completed"
+    assert result["briefings"][0]["path"] == str(base_path)
+    assert result["briefings"][0]["verification_status"] == "failed"
+    assert "Tavily unavailable" in result["errors"][-1]
 
 
 def test_save_briefing_scopes_consult_path_by_database(monkeypatch, tmp_path):

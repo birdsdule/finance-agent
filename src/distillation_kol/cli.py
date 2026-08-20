@@ -142,9 +142,10 @@ def cmd_brief(args: argparse.Namespace) -> int:
 
     from .briefing import build_briefing
     from .report import write_consult
+    from .verification import VerificationStatus, verify_briefing
 
     day = date.fromisoformat(args.date) if args.date else None
-    res = build_briefing(args.kol, day, force=args.force)
+    res = build_briefing(args.kol, day, force=args.force, db_path=args.db)
     print(res.text)
     if res.cached:
         print("\n（读取本地缓存，未重新生成 · 加 --force 可用最新模型重算）", file=sys.stderr)
@@ -166,7 +167,60 @@ def cmd_brief(args: argparse.Namespace) -> int:
             when=when,
         )
         print(f"\nSaved briefing: {path}")
+
+    if args.no_verify or res.cached or res.day is None or not res.video_urls:
+        return 0
+    try:
+        verification = verify_briefing(
+            args.kol,
+            res.day,
+            db_path=args.db,
+            force=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - the saved base briefing remains valid
+        print(f"\n交叉验证失败（基础简报已保存）：{exc}", file=sys.stderr)
+        return 1
+    print(f"\n{verification.text}")
+    if verification.status is not VerificationStatus.COMPLETED:
+        print(
+            f"\n交叉验证状态：{verification.status.value}（基础简报已保存，可稍后重试）",
+            file=sys.stderr,
+        )
+        return 1
     return 0
+
+
+def cmd_verify_brief(args: argparse.Namespace) -> int:
+    from datetime import date
+
+    from .verification import (
+        VerificationStatus,
+        verification_cache_paths,
+        verify_briefing,
+    )
+
+    day = date.fromisoformat(args.date)
+    try:
+        result = verify_briefing(
+            args.kol,
+            day,
+            db_path=args.db,
+            force=args.force,
+        )
+    except Exception as exc:  # noqa: BLE001 - present a safe actionable CLI error
+        print(f"交叉验证失败：{exc}", file=sys.stderr)
+        return 2
+    print(result.text)
+    json_path, markdown_path = verification_cache_paths(
+        args.kol,
+        day,
+        args.db,
+    )
+    print(
+        f"\nSaved verification: {markdown_path} (data: {json_path})",
+        file=sys.stderr,
+    )
+    return 0 if result.status is VerificationStatus.COMPLETED else 1
 
 
 def cmd_debate(args: argparse.Namespace) -> int:
@@ -567,11 +621,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("brief", help="daily briefing of a day's imported video(s)")
     sp.add_argument("--kol", required=True)
     sp.add_argument("--date", default=None, help="YYYY-MM-DD; default = latest imported day")
+    sp.add_argument("--db", default=None, help="database path (default: configured DKOL_DB_PATH)")
     sp.add_argument("--no-save", action="store_true",
                     help="don't write a briefing report under consults/<date>/")
+    sp.add_argument("--no-verify", action="store_true",
+                    help="skip network fact verification after a freshly generated briefing")
     sp.add_argument("--force", action="store_true",
                     help="regenerate via the LLM even if a cached briefing exists")
     sp.set_defaults(func=cmd_brief)
+
+    sp = sub.add_parser("verify-brief", help="fact-check an existing cached daily briefing")
+    sp.add_argument("--kol", required=True)
+    sp.add_argument("--date", required=True, help="YYYY-MM-DD")
+    sp.add_argument("--db", default=None, help="database path (default: configured DKOL_DB_PATH)")
+    sp.add_argument("--force", action="store_true",
+                    help="replace only the verification cache, preserving the base briefing")
+    sp.set_defaults(func=cmd_verify_brief)
 
     sp = sub.add_parser("debate", help="both agents answer the same question")
     sp.add_argument("question")

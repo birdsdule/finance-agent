@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("streamlit")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-from distillation_kol import automation, briefing, config  # noqa: E402
+from distillation_kol import automation, briefing, config, verification  # noqa: E402
 from distillation_kol.automation import (  # noqa: E402
     AutomationLaunch,
     AutomationStatus,
@@ -47,6 +47,7 @@ def _patch_dashboard_runtime(monkeypatch, tmp_path, db):
     monkeypatch.setattr(config, "IMPORT_SETTINGS_FILE", tmp_path / "import-settings.json")
     monkeypatch.setattr(config, "IMPORT_JOB_DIR", tmp_path / "import-jobs")
     monkeypatch.setattr(config, "BRIEF_CACHE_DIR", tmp_path / "briefings")
+    monkeypatch.setattr(config, "VERIFICATION_CACHE_DIR", tmp_path / "verifications")
     settings = config.load_automation_settings(
         {"DKOL_AUTOMATION_ROOT": str(tmp_path / "automation")},
         project_root=tmp_path,
@@ -294,6 +295,46 @@ def test_briefing_requires_explicit_generation_and_shows_failure(tmp_path, monke
     generate.click().run()
     assert not at.exception
     assert any("简报生成失败：LLM unavailable" in item.value for item in at.error)
+
+
+def test_briefing_verification_has_no_render_side_effect_and_contains_errors(
+    tmp_path,
+    monkeypatch,
+):
+    db = tmp_path / "t.db"
+    _seed_db(db)
+    with Store(db) as store:
+        store.add_raw_item(
+            RawItem(
+                kol_id="yt_blogger",
+                source=Source.YOUTUBE,
+                url="manual://yt_blogger/2026-08-18.txt",
+                published_at=datetime(2026, 8, 18, tzinfo=timezone.utc),
+                text="ACME 发布财报。",
+            )
+        )
+    _patch_dashboard_runtime(monkeypatch, tmp_path, db)
+    briefing._write_cached_briefing("yt_blogger", datetime(2026, 8, 18).date(), db, "base")
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise RuntimeError("Tavily offline")
+
+    monkeypatch.setattr(verification, "verify_briefing", fail)
+    at = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    at.run()
+
+    assert not at.exception
+    assert calls == []
+    assert any(button.label == "生成交叉验证" for button in at.button)
+
+    next(button for button in at.button if button.label == "生成交叉验证").click().run()
+
+    assert not at.exception
+    assert len(calls) == 1
+    assert any("交叉验证暂不可用：Tavily offline" in item.value for item in at.error)
+    assert any("基础简报未受影响" in item.value for item in at.info)
 
 
 def test_import_tab_passes_selected_database_to_scan_and_job(
