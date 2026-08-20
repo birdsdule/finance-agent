@@ -238,6 +238,18 @@ _AMBIGUOUS_PATTERNS = (
 _PRIMARY_DOMAINS = {
     "sec.gov",
     "federalreserve.gov",
+    "atlantafed.org",
+    "bostonfed.org",
+    "chicagofed.org",
+    "clevelandfed.org",
+    "dallasfed.org",
+    "kansascityfed.org",
+    "minneapolisfed.org",
+    "newyorkfed.org",
+    "philadelphiafed.org",
+    "richmondfed.org",
+    "stlouisfed.org",
+    "frbsf.org",
     "ecb.europa.eu",
     "bankofengland.co.uk",
     "pbc.gov.cn",
@@ -472,7 +484,14 @@ def source_authority_tier(domain: str) -> SourceAuthorityTier:
     if (
         _domain_matches(host, _PRIMARY_DOMAINS)
         or re.search(r"(?:^|\.)gov(?:\.[a-z]{2})?$", host)
-        or first_label in {"ir", "investor", "investors", "newsroom"}
+        or first_label
+        in {
+            "ir",
+            "investor",
+            "investors",
+            "newsroom",
+            "corporate",
+        }
     ):
         return SourceAuthorityTier.PRIMARY_OFFICIAL
     if _domain_matches(host, _INSTITUTION_DOMAINS):

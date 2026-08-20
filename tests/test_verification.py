@@ -198,6 +198,21 @@ def test_source_sufficiency_and_structured_verdict_rules():
     assert not verification.has_sufficient_confirmation([reuters])
     assert verification.has_sufficient_confirmation([reuters, ft])
 
+
+def test_source_authority_recognizes_central_banks_and_company_corporate_sites():
+    assert (
+        verification.source_authority_tier("www.atlantafed.org")
+        is SourceAuthorityTier.PRIMARY_OFFICIAL
+    )
+    assert (
+        verification.source_authority_tier("corporate.homedepot.com")
+        is SourceAuthorityTier.PRIMARY_OFFICIAL
+    )
+    assert (
+        verification.source_authority_tier("newsroom.example.com")
+        is SourceAuthorityTier.PRIMARY_OFFICIAL
+    )
+
     claims = [_claim("C1"), _claim("C2"), _claim("C3")]
     sources = [
         _source("E1", "C1", "reuters.com", SourceAuthorityTier.MAJOR_NEWS),
