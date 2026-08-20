@@ -41,6 +41,9 @@ MAX_BRIEFING_CHARS = 10000
 MAX_SNIPPET_CHARS = 700
 MAX_TITLE_CHARS = 240
 MAX_EXPLANATION_CHARS = 700
+MAX_EVIDENCE_IDS = 8
+MAX_RENDERED_SNIPPET_CHARS = 300
+MAX_INSUFFICIENT_DETAIL_SOURCES = 2
 
 
 class VerificationStatus(str, Enum):
@@ -107,7 +110,7 @@ class ClaimVerdict(BaseModel):
     claim_id: str = Field(min_length=1, max_length=40)
     verdict: Verdict
     explanation: str = Field(min_length=1, max_length=MAX_EXPLANATION_CHARS)
-    evidence_ids: list[str] = Field(default_factory=list, max_length=8)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=MAX_EVIDENCE_IDS)
 
 
 class VerificationIssue(BaseModel):
@@ -161,7 +164,16 @@ class VerdictSynthesisError(VerificationError):
 
 class _VerdictEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    verdicts: list[ClaimVerdict]
+    verdicts: list[Any]
+
+
+class _VerdictEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    claim_id: str = Field(min_length=1, max_length=40)
+    verdict: Verdict
+    explanation: str = Field(min_length=1, max_length=MAX_EXPLANATION_CHARS)
+    evidence_ids: list[Any] = Field(default_factory=list, max_length=64)
 
 
 EXTRACTION_SYSTEM = """\
@@ -280,7 +292,21 @@ _SENSITIVE_TEXT = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|token|auth|authorization|signature|sig)"
     r"=([^&\s]+)"
 )
-_URL_IN_TEXT = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+_URL_IN_TEXT = re.compile(
+    r"(?:(?:https?://)|(?:www\.))[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
+    re.IGNORECASE,
+)
+
+_SYNTHESIS_COVERAGE_EXPLANATION = (
+    "综合判定未提供唯一且结构有效的结论，已按证据不足处理。"
+)
+_SEARCH_FAILED_EXPLANATION = "该主张的联网搜索失败，已按证据不足处理。"
+_CONFIRMATION_THRESHOLD_EXPLANATION = (
+    "现有可靠证据未达到一个原始来源或两个独立来源的严格证实门槛。"
+)
+_RELIABLE_EVIDENCE_EXPLANATION = (
+    "引用的可靠证据不足以支持部分一致或存在冲突，已按证据不足处理。"
+)
 
 
 def _compact_text(value: object, maximum: int) -> str:
@@ -293,6 +319,11 @@ def _safe_error_message(exc: BaseException) -> str:
     if key:
         message = message.replace(key, "REDACTED")
     return _SENSITIVE_TEXT.sub(r"\1=REDACTED", message)
+
+
+def _redact_explanation_urls(value: str) -> str:
+    redacted = _URL_IN_TEXT.sub("链接已移除", value)
+    return _compact_text(redacted, MAX_EXPLANATION_CHARS) or "综合判定解释无有效文本。"
 
 
 def _strip_json_fence(raw: str) -> str:
@@ -594,46 +625,94 @@ def synthesize_claim_verdicts(
     except (VerificationError, ValidationError) as exc:
         raise VerdictSynthesisError("综合判定返回的结构无效") from exc
 
-    claim_by_id = {claim.id: claim for claim in claims}
     source_by_id = {source.id: source for source in sources}
     failed_claims = {
         issue.claim_id
         for issue in errors
         if issue.stage == "search" and issue.claim_id is not None
     }
-    verdict_by_claim: dict[str, ClaimVerdict] = {}
-    for verdict in envelope.verdicts:
-        if verdict.claim_id not in claim_by_id or verdict.claim_id in verdict_by_claim:
-            raise VerdictSynthesisError("综合判定包含未知或重复的主张编号")
-        if len(set(verdict.evidence_ids)) != len(verdict.evidence_ids):
-            raise VerdictSynthesisError("综合判定重复引用了同一证据编号")
-        try:
-            cited = [source_by_id[source_id] for source_id in verdict.evidence_ids]
-        except KeyError as exc:
-            raise VerdictSynthesisError(
-                f"综合判定引用了不存在的证据编号: {exc.args[0]}"
-            ) from exc
-        if any(verdict.claim_id not in source.claim_ids for source in cited):
-            raise VerdictSynthesisError("综合判定引用了属于其他主张的证据")
-        if verdict.claim_id in failed_claims and verdict.verdict is not Verdict.INSUFFICIENT:
-            raise VerdictSynthesisError("搜索失败的主张必须判为证据不足")
-        if _URL_IN_TEXT.search(verdict.explanation):
-            raise VerdictSynthesisError("综合判定解释中不得生成 URL")
-        if verdict.verdict is Verdict.CONFIRMED and not has_sufficient_confirmation(cited):
-            raise VerdictSynthesisError("已证实结论缺少一个原始来源或两个独立可靠来源")
-        if verdict.verdict in {Verdict.PARTIAL, Verdict.CONTRADICTED} and (
+    entries_by_claim: dict[str, list[Any]] = {claim.id: [] for claim in claims}
+    for raw_entry in envelope.verdicts:
+        if not isinstance(raw_entry, dict):
+            continue
+        raw_claim_id = raw_entry.get("claim_id")
+        if not isinstance(raw_claim_id, str):
+            continue
+        claim_id = raw_claim_id.strip()
+        if claim_id in entries_by_claim:
+            entries_by_claim[claim_id].append(raw_entry)
+
+    verdicts: list[ClaimVerdict] = []
+    for claim in claims:
+        raw_entries = entries_by_claim[claim.id]
+        entry: _VerdictEntry | None = None
+        if len(raw_entries) == 1:
+            try:
+                entry = _VerdictEntry.model_validate(raw_entries[0])
+            except ValidationError:
+                entry = None
+
+        if entry is None:
+            explanation = (
+                _SEARCH_FAILED_EXPLANATION
+                if claim.id in failed_claims
+                else _SYNTHESIS_COVERAGE_EXPLANATION
+            )
+            verdicts.append(
+                ClaimVerdict(
+                    claim_id=claim.id,
+                    verdict=Verdict.INSUFFICIENT,
+                    explanation=explanation,
+                    evidence_ids=[],
+                )
+            )
+            continue
+
+        evidence_ids: list[str] = []
+        cited: list[EvidenceSource] = []
+        seen_evidence_ids: set[str] = set()
+        for raw_evidence_id in entry.evidence_ids:
+            if not isinstance(raw_evidence_id, str):
+                continue
+            evidence_id = raw_evidence_id.strip()
+            if not evidence_id or evidence_id in seen_evidence_ids:
+                continue
+            seen_evidence_ids.add(evidence_id)
+            source = source_by_id.get(evidence_id)
+            if source is None or claim.id not in source.claim_ids:
+                continue
+            evidence_ids.append(evidence_id)
+            cited.append(source)
+            if len(evidence_ids) >= MAX_EVIDENCE_IDS:
+                break
+
+        verdict = entry.verdict
+        explanation = _redact_explanation_urls(entry.explanation)
+        if claim.id in failed_claims:
+            verdict = Verdict.INSUFFICIENT
+            explanation = _SEARCH_FAILED_EXPLANATION
+        elif verdict is Verdict.CONFIRMED and not has_sufficient_confirmation(cited):
+            verdict = Verdict.INSUFFICIENT
+            explanation = _CONFIRMATION_THRESHOLD_EXPLANATION
+        elif verdict in {Verdict.PARTIAL, Verdict.CONTRADICTED} and (
             not cited
             or all(
                 source.authority_tier is SourceAuthorityTier.UNKNOWN
                 for source in cited
             )
         ):
-            raise VerdictSynthesisError("部分一致或存在冲突必须引用可靠证据")
-        verdict_by_claim[verdict.claim_id] = verdict
+            verdict = Verdict.INSUFFICIENT
+            explanation = _RELIABLE_EVIDENCE_EXPLANATION
 
-    if set(verdict_by_claim) != set(claim_by_id):
-        raise VerdictSynthesisError("综合判定没有覆盖全部事实主张")
-    return [verdict_by_claim[claim.id] for claim in claims]
+        verdicts.append(
+            ClaimVerdict(
+                claim_id=claim.id,
+                verdict=verdict,
+                explanation=explanation,
+                evidence_ids=evidence_ids,
+            )
+        )
+    return verdicts
 
 
 def verification_cache_paths(
@@ -735,8 +814,8 @@ def load_cached_verification(
     return result.model_copy(update={"cached": True})
 
 
-def _escape_table(value: str) -> str:
-    return _compact_text(value, 1500).replace("\\", "\\\\").replace("|", "\\|")
+def _escape_table(value: str, maximum: int = 1500) -> str:
+    return _compact_text(value, maximum).replace("\\", "\\\\").replace("|", "\\|")
 
 
 def _escape_link_label(value: str) -> str:
@@ -749,6 +828,56 @@ _VERDICT_LABEL = {
     Verdict.CONTRADICTED: "❌ 存在冲突",
     Verdict.INSUFFICIENT: "⚪ 证据不足",
 }
+
+
+def _rendered_detail_sources(result: VerificationResult) -> list[EvidenceSource]:
+    source_by_id = {source.id: source for source in result.sources}
+    verdict_by_claim = {verdict.claim_id: verdict for verdict in result.verdicts}
+    selected: list[EvidenceSource] = []
+    selected_urls: set[str] = set()
+
+    def add_source(source: EvidenceSource) -> None:
+        if source.url in selected_urls:
+            return
+        selected_urls.add(source.url)
+        selected.append(source)
+
+    for claim in result.claims:
+        verdict = verdict_by_claim.get(claim.id)
+        if verdict is None:
+            continue
+        for evidence_id in verdict.evidence_ids:
+            source = source_by_id.get(evidence_id)
+            if source is not None:
+                add_source(source)
+
+    for claim in result.claims:
+        verdict = verdict_by_claim.get(claim.id)
+        if verdict is not None and verdict.verdict is not Verdict.INSUFFICIENT:
+            continue
+        cited_urls = {
+            source_by_id[evidence_id].url
+            for evidence_id in (verdict.evidence_ids if verdict is not None else [])
+            if evidence_id in source_by_id
+        }
+        candidates = sorted(
+            (
+                source
+                for source in result.sources
+                if claim.id in source.claim_ids and source.url not in cited_urls
+            ),
+            key=lambda source: (
+                _TIER_RANK[source.authority_tier],
+                source.domain,
+                source.id,
+            ),
+        )
+        for source in candidates:
+            cited_urls.add(source.url)
+            add_source(source)
+            if len(cited_urls) >= MAX_INSUFFICIENT_DETAIL_SOURCES:
+                break
+    return selected
 
 
 def render_verification_markdown(result: VerificationResult) -> str:
@@ -780,8 +909,8 @@ def render_verification_markdown(result: VerificationResult) -> str:
                 f"[{_escape_link_label(source.title)}]({source.url})"
             )
         lines.append(
-            f"| {_escape_table(claim.claim)} | {label} | "
-            f"{_escape_table(explanation)} | {' · '.join(links) or '—'} |"
+            f"| {_escape_table(claim.claim, 500)} | {label} | "
+            f"{_escape_table(explanation, 500)} | {' · '.join(links) or '—'} |"
         )
     if not result.claims:
         lines.append("| 本期未提取到适合联网核验的客观事实 | ⚪ 证据不足 | 未核验观点、预测或技术点位。 | — |")
@@ -792,13 +921,18 @@ def render_verification_markdown(result: VerificationResult) -> str:
             prefix = f"{issue.claim_id} · " if issue.claim_id else ""
             lines.append(f"- {prefix}{_escape_table(issue.message)}")
 
-    if result.sources:
+    detail_sources = _rendered_detail_sources(result)
+    if detail_sources:
         lines.extend(["", "<details>", "<summary>搜索证据详情</summary>", ""])
-        for source in result.sources:
+        for source in detail_sources:
             lines.append(
                 f"- **{source.id} · {source.authority_tier.value} · {source.domain}** "
                 f"[{_escape_link_label(source.title)}]({source.url})"
-                + (f" — {_escape_table(source.snippet)}" if source.snippet else "")
+                + (
+                    f" — {_escape_table(source.snippet, MAX_RENDERED_SNIPPET_CHARS)}"
+                    if source.snippet
+                    else ""
+                )
             )
         lines.extend(["", "</details>"])
     return "\n".join(lines).strip()

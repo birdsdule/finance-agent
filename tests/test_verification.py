@@ -237,46 +237,139 @@ def test_source_sufficiency_and_structured_verdict_rules():
     ]
 
 
+def test_synthesis_normalizes_invalid_claims_without_losing_valid_siblings():
+    claims = [_claim(f"C{index}") for index in range(1, 6)]
+    sources = [
+        _source("E1", "C1", "sec.gov", SourceAuthorityTier.PRIMARY_OFFICIAL),
+        _source("E2", "C2", "reuters.com", SourceAuthorityTier.MAJOR_NEWS),
+        _source("E3", "C3", "ft.com", SourceAuthorityTier.MAJOR_NEWS),
+        _source("E4", "C4", "example.com", SourceAuthorityTier.UNKNOWN),
+    ]
+
+    verdicts = verification.synthesize_claim_verdicts(
+        claims,
+        sources,
+        call_json=lambda *args, **kwargs: {
+            "verdicts": [
+                {
+                    "claim_id": "C1",
+                    "verdict": "confirmed",
+                    "explanation": "SEC 文件直接支持。",
+                    "evidence_ids": ["E1"],
+                },
+                {
+                    "claim_id": "C2",
+                    "verdict": "confirmed",
+                    "explanation": "只有一个媒体来源。",
+                    "evidence_ids": ["E2", "E404"],
+                },
+                {
+                    "claim_id": "C3",
+                    "verdict": "contradicted",
+                    "explanation": "可靠来源 https://hallucinated.example/source 直接否定。",
+                    "evidence_ids": ["E3"],
+                },
+                {
+                    "claim_id": "C4",
+                    "verdict": "partial",
+                    "explanation": "未知来源只支持一部分。",
+                    "evidence_ids": ["E4"],
+                },
+            ]
+        },
+    )
+
+    assert [verdict.verdict for verdict in verdicts] == [
+        Verdict.CONFIRMED,
+        Verdict.INSUFFICIENT,
+        Verdict.CONTRADICTED,
+        Verdict.INSUFFICIENT,
+        Verdict.INSUFFICIENT,
+    ]
+    assert verdicts[0].evidence_ids == ["E1"]
+    assert verdicts[1].evidence_ids == ["E2"]
+    assert "严格证实门槛" in verdicts[1].explanation
+    assert verdicts[2].evidence_ids == ["E3"]
+    assert "http" not in verdicts[2].explanation
+    assert "链接已移除" in verdicts[2].explanation
+    assert verdicts[3].evidence_ids == ["E4"]
+    assert "可靠证据" in verdicts[3].explanation
+    assert verdicts[4].evidence_ids == []
+    assert "综合判定未提供" in verdicts[4].explanation
+
+
+def test_synthesis_ignores_duplicate_unknown_and_wrong_claim_entries():
+    claims = [_claim(f"C{index}") for index in range(1, 5)]
+    sources = [
+        _source("E1", "C1", "reuters.com", SourceAuthorityTier.MAJOR_NEWS),
+        _source("E2", "C2", "sec.gov", SourceAuthorityTier.PRIMARY_OFFICIAL),
+        _source("E3", "C3", "ft.com", SourceAuthorityTier.MAJOR_NEWS),
+    ]
+
+    verdicts = verification.synthesize_claim_verdicts(
+        claims,
+        sources,
+        call_json=lambda *args, **kwargs: {
+            "verdicts": [
+                {
+                    "claim_id": "C1",
+                    "verdict": "partial",
+                    "explanation": "可靠证据只支持部分事实。",
+                    "evidence_ids": ["E1", "E1", "E404", "E2"],
+                },
+                {
+                    "claim_id": "C2",
+                    "verdict": "confirmed",
+                    "explanation": "第一份重复结论。",
+                    "evidence_ids": ["E2"],
+                },
+                {
+                    "claim_id": "C2",
+                    "verdict": "insufficient",
+                    "explanation": "第二份重复结论。",
+                    "evidence_ids": [],
+                },
+                {
+                    "claim_id": "C3",
+                    "verdict": "certain",
+                    "explanation": "未知 verdict 值。",
+                    "evidence_ids": ["E3"],
+                },
+                {
+                    "claim_id": "C404",
+                    "verdict": "confirmed",
+                    "explanation": "未知主张。",
+                    "evidence_ids": ["E2"],
+                },
+                "invalid entry",
+            ]
+        },
+    )
+
+    assert verdicts[0].verdict is Verdict.PARTIAL
+    assert verdicts[0].evidence_ids == ["E1"]
+    assert [verdict.verdict for verdict in verdicts[1:]] == [
+        Verdict.INSUFFICIENT,
+        Verdict.INSUFFICIENT,
+        Verdict.INSUFFICIENT,
+    ]
+    assert all(verdict.evidence_ids == [] for verdict in verdicts[1:])
+    assert all("综合判定未提供" in verdict.explanation for verdict in verdicts[1:])
+
+
 @pytest.mark.parametrize(
     "payload",
     [
-        {
-            "verdicts": [
-                {
-                    "claim_id": "C1",
-                    "verdict": "confirmed",
-                    "explanation": "unsupported",
-                    "evidence_ids": ["E404"],
-                }
-            ]
-        },
-        {
-            "verdicts": [
-                {
-                    "claim_id": "C1",
-                    "verdict": "insufficient",
-                    "explanation": "See https://hallucinated.example/source",
-                    "evidence_ids": [],
-                }
-            ]
-        },
-        {
-            "verdicts": [
-                {
-                    "claim_id": "C1",
-                    "verdict": "confirmed",
-                    "explanation": "one media source is not enough",
-                    "evidence_ids": ["E1"],
-                }
-            ]
-        },
+        "not json",
+        {"verdicts": "not-a-list"},
+        {"verdicts": [], "unexpected": True},
     ],
 )
-def test_synthesis_rejects_hallucinated_or_insufficient_confirmation(payload):
-    with pytest.raises(VerdictSynthesisError):
+def test_synthesis_still_rejects_structurally_invalid_envelope(payload):
+    with pytest.raises(VerdictSynthesisError, match="结构无效"):
         verification.synthesize_claim_verdicts(
             [_claim("C1")],
-            [_source("E1", "C1", "reuters.com", SourceAuthorityTier.MAJOR_NEWS)],
+            [],
             call_json=lambda *args, **kwargs: payload,
         )
 
@@ -323,9 +416,9 @@ def test_partial_search_failure_is_local_and_base_briefing_is_untouched(
                 },
                 {
                     "claim_id": "C2",
-                    "verdict": "insufficient",
-                    "explanation": "搜索失败。",
-                    "evidence_ids": [],
+                    "verdict": "confirmed",
+                    "explanation": "模型不应覆盖搜索失败。",
+                    "evidence_ids": ["E1"],
                 },
             ]
         }
@@ -348,6 +441,8 @@ def test_partial_search_failure_is_local_and_base_briefing_is_untouched(
         Verdict.CONFIRMED,
         Verdict.INSUFFICIENT,
     ]
+    assert "联网搜索失败" in result.verdicts[1].explanation
+    assert result.verdicts[1].evidence_ids == []
     assert calls == {"extract": 1, "synthesis": 1}
     assert "super-secret" not in json.dumps(result.model_dump(mode="json"))
     assert briefing.load_cached_briefing("yt_blogger", DAY, db_path=db) == original
@@ -393,7 +488,10 @@ def test_all_search_failures_return_failed_result_without_synthesis(
     assert briefing.load_cached_briefing("yt_blogger", DAY, db_path=db) == original
 
 
-def test_invalid_synthesis_preserves_evidence_as_explicit_failure(tmp_path, monkeypatch):
+def test_structurally_invalid_synthesis_preserves_evidence_as_explicit_failure(
+    tmp_path,
+    monkeypatch,
+):
     db = _seed_ready_briefing(tmp_path, monkeypatch)
 
     def fake_call(system, user, model=None):
@@ -410,16 +508,7 @@ def test_invalid_synthesis_preserves_evidence_as_explicit_failure(tmp_path, monk
                     }
                 ]
             }
-        return {
-            "verdicts": [
-                {
-                    "claim_id": "C1",
-                    "verdict": "confirmed",
-                    "explanation": "hallucinated",
-                    "evidence_ids": ["E999"],
-                }
-            ]
-        }
+        return {"verdicts": "not-a-list"}
 
     result = verification.verify_briefing(
         "yt_blogger",
@@ -436,6 +525,71 @@ def test_invalid_synthesis_preserves_evidence_as_explicit_failure(tmp_path, monk
     assert any(issue.stage == "synthesis" for issue in result.errors)
     cached = verification.load_cached_verification("yt_blogger", DAY, db_path=db)
     assert cached is not None and cached.sources == result.sources
+
+
+def test_rendering_limits_source_details_to_relevant_deduplicated_evidence():
+    claims = [_claim("C1"), _claim("C2"), _claim("C3")]
+    sources = [
+        _source(
+            "E1", "C1", "sec.gov", SourceAuthorityTier.PRIMARY_OFFICIAL
+        ).model_copy(update={"snippet": "A" * 500}),
+        _source(
+            "E2", "C2", "reuters.com", SourceAuthorityTier.MAJOR_NEWS
+        ).model_copy(update={"snippet": "B" * 500}),
+        _source(
+            "E3", "C2", "ft.com", SourceAuthorityTier.MAJOR_NEWS
+        ).model_copy(update={"snippet": "C" * 500}),
+        _source(
+            "E4", "C2", "wsj.com", SourceAuthorityTier.MAJOR_NEWS
+        ).model_copy(update={"snippet": "D" * 500}),
+        _source(
+            "E5", "C3", "sec.gov", SourceAuthorityTier.PRIMARY_OFFICIAL
+        ).model_copy(
+            update={
+                "url": "https://sec.gov/article",
+                "snippet": "duplicate URL",
+            }
+        ),
+        _source(
+            "E6", "C1", "example.com", SourceAuthorityTier.UNKNOWN
+        ).model_copy(update={"snippet": "uncited"}),
+    ]
+    verdicts = [
+        verification.ClaimVerdict(
+            claim_id="C1",
+            verdict=Verdict.CONFIRMED,
+            explanation="原始来源支持。",
+            evidence_ids=["E1"],
+        ),
+        verification.ClaimVerdict(
+            claim_id="C2",
+            verdict=Verdict.INSUFFICIENT,
+            explanation="没有达到严格门槛。",
+            evidence_ids=[],
+        ),
+        verification.ClaimVerdict(
+            claim_id="C3",
+            verdict=Verdict.INSUFFICIENT,
+            explanation="引用来源与既有来源重复。",
+            evidence_ids=["E5"],
+        ),
+    ]
+    result = _verification_result(VerificationStatus.COMPLETED).model_copy(
+        update={"claims": claims, "verdicts": verdicts, "sources": sources}
+    )
+
+    markdown = verification.render_verification_markdown(result)
+    details = markdown.split("<details>", 1)[1]
+
+    assert "**E1 " in details
+    assert "**E2 " in details and "**E3 " in details
+    assert "**E4 " not in details
+    assert "**E5 " not in details
+    assert "**E6 " not in details
+    assert details.count("https://sec.gov/article") == 1
+    assert "A" * 300 in details
+    assert "A" * 301 not in details
+    assert len(markdown) < 5000
 
 
 def test_cache_is_db_scoped_forceable_and_reports_corruption_or_versions(
