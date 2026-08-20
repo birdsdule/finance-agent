@@ -18,6 +18,7 @@ venv/
 # Env / secrets
 .env
 .env.*
+!.env.example
 
 # Runtime data (db, fetched content, per-user kol config)
 data/
